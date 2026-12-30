@@ -13,30 +13,22 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"toosimple/wire"
 )
 
 type client struct {
-	server, name, pin, token string
-	dialer                   *net.Dialer
-	h2                       *http2.Transport
-	slots                    []*slot
-	mu                       sync.Mutex
-	next                     int
+	server, name, pin string
+	dialer            *net.Dialer
+	headers           []hpack.HeaderField
+	pool              pool
 }
 
-type slot struct {
-	mu sync.Mutex
-	cc *http2.ClientConn
-}
-
-func (c *client) dial(ctx context.Context) (*http2.ClientConn, error) {
+func (c *client) dial(ctx context.Context) (*h2conn, error) {
 	raw, err := c.dialer.DialContext(ctx, "tcp", c.server)
 	if err != nil {
 		return nil, err
@@ -61,26 +53,27 @@ func (c *client) dial(ctx context.Context) (*http2.ClientConn, error) {
 		raw.Close()
 		return nil, fmt.Errorf("服务端没用 HTTP/2: %q", p)
 	}
-	return c.h2.NewClientConn(u)
+	h, err := newH2(u)
+	if err != nil {
+		raw.Close()
+	}
+	return h, err
 }
 
-// conn 轮流用几条连接：一条丢包卡住时，别的不受影响。
-func (c *client) conn(ctx context.Context) (*http2.ClientConn, error) {
-	c.mu.Lock()
-	s := c.slots[c.next%len(c.slots)]
-	c.next++
-	c.mu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cc != nil && s.cc.CanTakeNewRequest() {
-		return s.cc, nil
+func requestHeaders(name, token string) []hpack.HeaderField {
+	origin := "https://" + name
+	return []hpack.HeaderField{
+		{Name: ":method", Value: "POST"}, {Name: ":authority", Value: name},
+		{Name: ":scheme", Value: "https"}, {Name: ":path", Value: tunnelPath},
+		{Name: "authorization", Value: "Bearer " + token},
+		{Name: "content-type", Value: "application/octet-stream"},
+		{Name: "user-agent", Value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"},
+		{Name: "accept", Value: "*/*"}, {Name: "origin", Value: origin},
+		{Name: "sec-fetch-site", Value: "same-origin"}, {Name: "sec-fetch-mode", Value: "cors"}, {Name: "sec-fetch-dest", Value: "empty"},
+		{Name: "referer", Value: origin + "/"},
+		{Name: "accept-encoding", Value: "gzip, deflate, br, zstd"}, {Name: "accept-language", Value: "en-US,en;q=0.9"},
+		{Name: "priority", Value: "u=1, i"},
 	}
-	cc, err := c.dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s.cc = cc
-	return cc, nil
 }
 
 func (c *client) serve(l *net.TCPConn) {
@@ -89,64 +82,65 @@ func (c *client) serve(l *net.TCPConn) {
 	if err != nil {
 		return
 	}
-	// 等一小会儿，把目标地址和应用的第一段数据合在一起发，省一个来回。
-	early := make([]byte, 8<<10)
+	// 等一小会儿，把目标地址和应用的第一段数据放进同一个请求头，省一个来回。
+	early := make([]byte, wire.MaxEarly)
 	l.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
 	n, rerr := l.Read(early)
 	l.SetReadDeadline(time.Time{})
 	var ne net.Error
 	ended := rerr != nil && !(errors.As(rerr, &ne) && ne.Timeout())
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	dctx, dcancel := context.WithTimeout(ctx, 15*time.Second)
-	cc, err := c.conn(dctx)
-	dcancel()
+	first := min(n, wire.RequestSize())
+	hello, err := wire.Hello(target, early[:first])
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	h, err := c.pool.get(ctx)
+	cancel()
 	if err != nil {
 		log.Print("连不上服务端: ", err)
+		l.SetLinger(0)
 		return
 	}
-	hello, err := wire.Hello(target, early[:n])
-	if err != nil {
-		return
-	}
-	pr, pw := io.Pipe()
-	upDone := make(chan struct{})
-	go func() {
-		defer close(upDone)
-		w := wire.NewWriter(pw)
-		_, err := w.Write(hello)
-		if err == nil && !ended {
-			_, err = pump(w, l, nil)
-		}
-		if err == nil {
-			err = w.CloseWrite()
-		}
-		pw.CloseWithError(err)
-	}()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+c.name+tunnelPath, pr)
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	res, err := cc.RoundTrip(req)
+	s, err := h.open(append(c.headers[:len(c.headers):len(c.headers)],
+		hpack.HeaderField{Name: "cookie", Value: "s=" + hello, Sensitive: true}))
 	if err != nil {
 		log.Print("隧道没建成: ", err)
 		l.SetLinger(0)
 		return
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		log.Printf("服务端回了 %d", res.StatusCode)
+	defer s.Close()
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		w := wire.NewRequestWriter(s)
+		var err error
+		if first < n {
+			_, err = w.Write(early[first:n])
+		}
+		if err == nil && !ended {
+			_, err = pump(w, l, nil)
+		}
+		if err != nil {
+			s.Close()
+			return
+		}
+		w.CloseWrite()
+	}()
+	code, err := s.waitStatus()
+	if err != nil || code != http.StatusOK {
+		log.Printf("隧道没建成: 状态 %d %v", code, err)
 		l.SetLinger(0)
 		return
 	}
-	if _, err := pump(l, wire.NewReader(res.Body), nil); err != nil {
+	if _, err := pump(l, wire.NewReader(s), nil); err != nil {
 		l.SetLinger(0)
 		return
 	}
 	l.CloseWrite()
 	select {
 	case <-upDone:
-		io.Copy(io.Discard, res.Body)
+		io.Copy(io.Discard, s)
 	case <-time.After(halfCloseWait):
 	}
 }
@@ -206,17 +200,14 @@ func runClient(args []string) {
 	srv := f.String("server", "", "服务端 主机:端口")
 	name := f.String("name", "localhost", "证书上的域名")
 	pin := f.String("pin", "", "自签证书的指纹")
-	conns := f.Int("conns", 3, "同时开几条连接")
+	conns := f.Int("conns", 2, "最多同时开几条连接")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
 	f.Parse(args)
 
-	c := &client{server: *srv, name: *name, pin: *pin, token: token(password()),
-		dialer: &net.Dialer{Control: tune(*cc, *lowat), Timeout: 10 * time.Second},
-		h2:     &http2.Transport{ReadIdleTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}}
-	for range max(1, *conns) {
-		c.slots = append(c.slots, &slot{})
-	}
+	c := &client{server: *srv, name: *name, pin: *pin, headers: requestHeaders(*name, token(password())),
+		dialer: &net.Dialer{Control: tune(*cc, *lowat), Timeout: 10 * time.Second}}
+	c.pool = pool{dial: c.dial, max: max(1, *conns)}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)

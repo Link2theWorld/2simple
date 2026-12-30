@@ -10,7 +10,17 @@ let pass = ProcessInfo.processInfo.environment["TS_PASSWORD"]!
 let token = HMAC<SHA256>.authenticationCode(for: Data("too-simple/0".utf8), using: SymmetricKey(data: Data(pass.utf8)))
     .map { String(format: "%02x", $0) }.joined()
 let q = DispatchQueue(label: "ts", autoreleaseFrequency: .workItem)
-let paddedFrames = 8, maxData = 16380
+let paddedFrames = 8, maxData = 16380, maxEarly = 4096
+let origin = base.absoluteString
+
+// 请求头里先带多少数据：长短随机，和普通网页请求差不多。
+func requestSize() -> Int {
+    switch Int.random(in: 0..<20) {
+    case 0..<12: return Int.random(in: 45..<115)
+    case 12..<17: return Int.random(in: 110..<380)
+    default: return Int.random(in: 380..<710)
+    }
+}
 
 // 最朴素的本地连接：非阻塞套接字，读写都在 q 上。
 final class Sock {
@@ -40,6 +50,14 @@ final class Sock {
         guard fd >= 0 else { return }
         want = (lo, hi, f)
         if !rOn { rOn = true; rs.resume() }
+    }
+
+    // 不等了。返回 false 表示本来就没在等。
+    func stopReceiving() -> Bool {
+        guard fd >= 0, want != nil else { return false }
+        want = nil
+        if rOn { rOn = false; rs.suspend() }
+        return true
     }
 
     private func readable() {
@@ -91,7 +109,7 @@ final class Tunnel: NSObject, StreamDelegate {
     var input: InputStream?, output: OutputStream!
     var upQueue = Data(), upFrames = 0, upEOF = false, reading = false
     var downBuf = Data(), downEOF = false, padLeft = 0, dataLeft = 0
-    var pending = 0, suspended = false, dead = false, finSent = false
+    var pending = 0, suspended = false, dead = false, finSent = false, taken = false
 
     init(_ c: Sock) { self.c = c }
 
@@ -102,7 +120,7 @@ final class Tunnel: NSObject, StreamDelegate {
         repeat {
             let p = rest.prefix(maxData); rest = rest.dropFirst(p.count)
             var pad = 0
-            if upFrames < paddedFrames { upFrames += 1; pad = p.count < 512 ? Int.random(in: 128..<1024) : Int.random(in: 0..<256) }
+            if upFrames < paddedFrames { upFrames += 1; pad = Int.random(in: 0..<(p.count < 512 ? 120 : 256)) }
             out.append(contentsOf: [UInt8(p.count >> 8), UInt8(p.count & 255), UInt8(pad >> 8), UInt8(pad & 255)])
             out.append(p)
             if pad > 0 { out.append(Data(count: pad)) }
@@ -110,7 +128,7 @@ final class Tunnel: NSObject, StreamDelegate {
         return out
     }
 
-    func open(_ target: String, early: Data) {
+    func open(_ target: String, early: Data, ended: Bool) {
         var i: InputStream?, o: OutputStream?
         Stream.getBoundStreams(withBufferSize: 128 << 10, inputStream: &i, outputStream: &o)
         input = i; output = o
@@ -121,9 +139,20 @@ final class Tunnel: NSObject, StreamDelegate {
         r.httpMethod = "POST"; r.timeoutInterval = 86400
         r.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        r.setValue("*/*", forHTTPHeaderField: "Accept")
+        r.setValue(origin, forHTTPHeaderField: "Origin")
+        r.setValue(origin + "/", forHTTPHeaderField: "Referer")
+        r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        // 地址长度(1) 主机:端口 数据长度(2) 最早的数据 填充
+        let first = early.prefix(requestSize()), rest = early.dropFirst(first.count)
+        var hello = Data([UInt8(target.utf8.count)]) + Data(target.utf8) + Data([UInt8(first.count >> 8), UInt8(first.count & 255)]) + first
+        hello.append(Data(count: Int.random(in: 0..<60)))
+        let text = hello.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        r.setValue("s=" + text, forHTTPHeaderField: "Cookie")
         task = session.uploadTask(withStreamedRequest: r)
         tunnels[task.taskIdentifier] = self
-        upQueue = frame(Data([UInt8(target.utf8.count)]) + Data(target.utf8) + early)
+        if !rest.isEmpty { upQueue = frame(Data(rest)) }
+        if ended { upEOF = true; upQueue.append(frame(Data())) }
         task.resume()
         readLocal()
     }
@@ -141,7 +170,7 @@ final class Tunnel: NSObject, StreamDelegate {
     }
 
     func flushUp() {
-        guard !dead, let o = output else { return }
+        guard taken, !dead, let o = output else { return }
         while o.hasSpaceAvailable, !upQueue.isEmpty {
             let n = upQueue.withUnsafeBytes { o.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count) }
             if n <= 0 { break }
@@ -208,6 +237,8 @@ final class D: NSObject, URLSessionDataDelegate {
     }
     func urlSession(_ s: URLSession, task: URLSessionTask, needNewBodyStream done: @escaping (InputStream?) -> Void) {
         let t = tunnels[task.taskIdentifier]; done(t?.input); t?.input = nil
+        // 系统接手之后才开始写。
+        q.async { t?.taken = true; t?.flushUp() }
     }
     func urlSession(_ s: URLSession, dataTask t: URLSessionDataTask, didReceive r: URLResponse, completionHandler done: @escaping (URLSession.ResponseDisposition) -> Void) {
         done((r as? HTTPURLResponse)?.statusCode == 200 ? .allow : .cancel)
@@ -235,7 +266,17 @@ func accept(_ c: Sock) {
         need(c, 4) { r in
             let go = { (host: String) in need(c, 2) { p in
                 c.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
-                Tunnel(c).open("\(host):\(Int(p[0]) << 8 | Int(p[1]))", early: Data())
+                let target = "\(host):\(Int(p[0]) << 8 | Int(p[1]))"
+                guard target.utf8.count < 256 else { return c.close(reset: true) }
+                // 等一小会儿，把应用的第一段数据放进同一个请求头，省一个来回。
+                var opened = false
+                c.receive(1, maxEarly) { d, fin, bad in
+                    opened = true
+                    bad ? c.close(reset: true) : Tunnel(c).open(target, early: d, ended: fin)
+                }
+                q.asyncAfter(deadline: .now() + .milliseconds(10)) {
+                    if !opened, c.stopReceiving() { Tunnel(c).open(target, early: Data(), ended: false) }
+                }
             } }
             switch r[3] {
             case 1: need(c, 4) { go($0.map(String.init).joined(separator: ".")) }

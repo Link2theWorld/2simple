@@ -4,12 +4,14 @@
 //
 //	帧：数据长度(2) 填充长度(2) 数据 填充
 //	数据长度为 0 的帧表示这个方向正常结束；没见到它就断了，算意外中断。
-//	上行第一帧的数据：地址长度(1) 主机:端口 最早的一段数据
 //
-// 每个方向的前 8 帧带随机长度的填充，之后填充长度都是 0。
+// 目标地址和应用最早的一段数据编码后放在请求头里，见 Hello。
+//
+// 每个方向开头的几帧带随机长度的填充，之后填充长度都是 0。
 package wire
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -26,23 +28,47 @@ const (
 type Writer struct {
 	w   io.Writer
 	n   int
+	up  bool // 上行：小帧的填充短一些
 	buf []byte
 }
 
 func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
 
+// NewRequestWriter 给上行用，和 NewWriter 只差填充的长短。
+func NewRequestWriter(w io.Writer) *Writer { return &Writer{w: w, up: true} }
+
+// RequestSize 随机给出一个普通网页请求的大小：多数几十到一百多字节，少数几百。
+func RequestSize() int {
+	switch r := rand.IntN(20); {
+	case r < 12:
+		return 45 + rand.IntN(70)
+	case r < 17:
+		return 110 + rand.IntN(270)
+	default:
+		return 380 + rand.IntN(330)
+	}
+}
+
 func (w *Writer) frame(d []byte) error {
 	pad := 0
 	if w.n < PaddedFrames {
 		w.n++
-		if pad = rand.IntN(256); len(d) < 512 {
+		switch {
+		case w.up && len(d) < 512:
+			pad = rand.IntN(120)
+		case len(d) < 512:
 			pad = 128 + rand.IntN(maxPad-128)
+		default:
+			pad = rand.IntN(256)
 		}
 	}
 	w.buf = binary.BigEndian.AppendUint16(w.buf[:0], uint16(len(d)))
 	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(pad))
 	w.buf = append(w.buf, d...)
 	w.buf = append(w.buf, make([]byte, pad)...)
+	if l, ok := w.w.(lastWriter); ok && len(d) == 0 {
+		return l.WriteLast(w.buf)
+	}
 	_, err := w.w.Write(w.buf)
 	return err
 }
@@ -62,6 +88,9 @@ func (w *Writer) Write(p []byte) (int, error) {
 
 // CloseWrite 告诉对方这个方向正常结束。
 func (w *Writer) CloseWrite() error { return w.frame(nil) }
+
+// lastWriter 能把最后一段数据和“写完了”一起发出去，省一个小包。
+type lastWriter interface{ WriteLast(p []byte) error }
 
 type Reader struct {
 	r    io.Reader
@@ -113,24 +142,32 @@ func noEOF(err error) error {
 	return err
 }
 
-// Hello 拼出上行第一帧的内容。
-func Hello(target string, early []byte) ([]byte, error) {
-	if len(target) == 0 || len(target) > 255 {
-		return nil, errors.New("地址长度不对")
+// MaxEarly 是请求头里最多带多少早到的数据，多出来的走正文。
+const MaxEarly = 4 << 10
+
+// Hello 编出放在请求头里的内容：地址长度(1) 主机:端口 数据长度(2) 最早的数据 填充。
+func Hello(target string, early []byte) (string, error) {
+	if len(target) == 0 || len(target) > 255 || len(early) > MaxEarly {
+		return "", errors.New("长度不对")
 	}
 	b := append([]byte{byte(len(target))}, target...)
-	return append(b, early...), nil
+	b = binary.BigEndian.AppendUint16(b, uint16(len(early)))
+	b = append(b, early...)
+	b = append(b, make([]byte, rand.IntN(60))...)
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ReadTarget 读出目标地址；剩下的早到数据留在 r 里继续读。
-func ReadTarget(r io.Reader) (string, error) {
-	var l [1]byte
-	if _, err := io.ReadFull(r, l[:]); err != nil {
-		return "", err
+// ParseHello 是 Hello 的反过程。
+func ParseHello(s string) (target string, early []byte, err error) {
+	bad := errors.New("请求头格式不对")
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(b) < 1 || b[0] == 0 || len(b) < 1+int(b[0])+2 {
+		return "", nil, bad
 	}
-	b := make([]byte, l[0])
-	if _, err := io.ReadFull(r, b); err != nil {
-		return "", err
+	target, b = string(b[1:1+b[0]]), b[1+int(b[0]):]
+	n := int(binary.BigEndian.Uint16(b))
+	if len(b) < 2+n {
+		return "", nil, bad
 	}
-	return string(b), nil
+	return target, b[2 : 2+n], nil
 }

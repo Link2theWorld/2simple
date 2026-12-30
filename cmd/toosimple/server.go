@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,6 +27,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"toosimple/wire"
 )
@@ -41,7 +45,7 @@ type server struct {
 
 // 不让客户端借隧道去连服务器自己的内部端口。
 func (s *server) check(_, addr string, _ syscall.RawConn) error {
-	if s.allowed[addr] {
+	if s.allowed[addr] || s.allowed["*"] {
 		return nil
 	}
 	ap, err := netip.ParseAddrPort(addr)
@@ -62,6 +66,13 @@ func (s *server) isTunnel(r *http.Request) bool {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	h.Set("Vary", "Accept-Encoding, Origin")
+	h.Set("X-Request-Id", randomText(16+mrand.IntN(400)))
 	if s.isTunnel(r) {
 		s.tunnel(w, r)
 		return
@@ -75,9 +86,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, page)
 }
 
+func randomText(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)[:n]
+}
+
 func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
-	up := wire.NewReader(r.Body)
-	target, err := wire.ReadTarget(up)
+	ck, err := r.Cookie("s")
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	target, early, err := wire.ParseHello(ck.Value)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -90,6 +111,12 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	if len(early) > 0 {
+		if _, err := c.Write(early); err != nil {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+	}
 	stop := context.AfterFunc(r.Context(), func() { c.Close() })
 	defer stop()
 
@@ -103,7 +130,7 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		if _, err := pump(c, up, nil); err != nil {
+		if _, err := pump(c, wire.NewReader(r.Body), nil); err != nil {
 			c.Close()
 			return
 		}
@@ -132,7 +159,7 @@ func runServer(args []string) {
 	key := f.String("key", "key.pem", "私钥")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
-	allow := f.String("allow", "", "测试用：额外放行的内部地址，逗号分隔")
+	allow := f.String("allow", "", "测试用：额外放行的内部地址，逗号分隔，* 是全部")
 	f.Parse(args)
 
 	s := &server{token: token(password()), allowed: map[string]bool{}}
@@ -152,15 +179,14 @@ func runServer(args []string) {
 	}
 	srv := &http.Server{
 		Handler:           s,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12},
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       5 * time.Minute,
-		HTTP2: &http.HTTP2Config{
-			MaxConcurrentStreams:          250,
-			MaxReceiveBufferPerConnection: 8 << 20,
-			MaxReceiveBufferPerStream:     4 << 20,
-			SendPingTimeout:               30 * time.Second,
-			PingTimeout:                   15 * time.Second,
+	}
+	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 8 << 20, MaxUploadBufferPerStream: 4 << 20, IdleTimeout: srv.IdleTimeout}
+	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
+		"h2": func(hs *http.Server, c *tls.Conn, h http.Handler) {
+			h2.ServeConn(&lazyWindow{Conn: c}, &http2.ServeConnOpts{BaseConfig: hs, Handler: h})
 		},
 	}
 	log.Printf("服务端已启动 %s", ln.Addr())

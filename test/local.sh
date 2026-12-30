@@ -22,7 +22,7 @@ t down -mb 200 -p 3; rss 下载后; t up -mb 200 -p 3; rss 上传后; t echo -n 
 rss 测完
 c() { curl -sk --noproxy '*' --max-time 5 "$@"; }
 c -o /dev/null -w '首页 %{http_code}，HTTP/%{http_version}\n' https://127.0.0.1:$srv/
-a=$(c -X POST -i https://127.0.0.1:$srv/api/v1/sync -d x | grep -vi '^date'); b=$(c -X POST -i https://127.0.0.1:$srv/nope -d x | grep -vi '^date')
+a=$(c -X POST -i https://127.0.0.1:$srv/api/v1/sync -d x | grep -viE '^(date|x-request-id):'); b=$(c -X POST -i https://127.0.0.1:$srv/nope -d x | grep -viE '^(date|x-request-id):')
 if [ -n "$a" ] && [ "$a" = "$b" ]; then echo "未授权：隧道地址和不存在的网页回应一样"; else echo "未授权：回应不一样！"; fi
 bad=0; for x in 127.0.0.1:$srv localhost:22 192.168.1.1:80 169.254.169.254:80 100.100.100.200:80; do
   r=$(curl -s --max-time 3 --noproxy '' -x socks5h://127.0.0.1:$sock "http://$x/" -o /dev/null -w '%{http_code}'); [ "$r" = 000 ] || bad=1; done

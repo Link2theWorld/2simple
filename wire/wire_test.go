@@ -15,6 +15,9 @@ func TestRoundTrip(t *testing.T) {
 		rand.Read(src)
 		var net bytes.Buffer
 		w := NewWriter(&net)
+		if i%2 == 0 {
+			w = NewRequestWriter(&net)
+		}
 		for p := src; len(p) > 0; {
 			n := min(len(p), 1+mr.IntN(40<<10))
 			if m, err := w.Write(p[:n]); err != nil || m != n {
@@ -48,12 +51,22 @@ func TestTruncated(t *testing.T) {
 	}
 }
 
-func TestTarget(t *testing.T) {
-	h, _ := Hello("example.com:443", []byte("early"))
-	r := bytes.NewReader(h)
-	got, err := ReadTarget(r)
-	rest, _ := io.ReadAll(r)
-	if err != nil || got != "example.com:443" || string(rest) != "early" {
-		t.Fatal(got, err, rest)
+func TestHello(t *testing.T) {
+	early := make([]byte, 1500)
+	rand.Read(early)
+	for _, e := range [][]byte{nil, early[:1], early} {
+		h, err := Hello("example.com:443", e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, got, err := ParseHello(h)
+		if err != nil || target != "example.com:443" || !bytes.Equal(got, e) {
+			t.Fatal(target, err)
+		}
+	}
+	for _, h := range []string{"", "AA", "BWFi", "!!", "AWEA", "AWH__w"} {
+		if _, _, err := ParseHello(h); err == nil {
+			t.Errorf("%q 居然没报错", h)
+		}
 	}
 }
