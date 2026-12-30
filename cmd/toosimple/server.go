@@ -1,0 +1,189 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"toosimple/wire"
+)
+
+const page = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Notes</title>
+<style>body{font:17px/1.6 Georgia,serif;max-width:40em;margin:4em auto;padding:0 1em}</style>
+<h1>Notes</h1><p>Short notes on gardening, bread and slow weekends.</p></html>`
+
+type server struct {
+	token   string
+	dialer  *net.Dialer
+	allowed map[string]bool
+}
+
+// 不让客户端借隧道去连服务器自己的内部端口。
+func (s *server) check(_, addr string, _ syscall.RawConn) error {
+	if s.allowed[addr] {
+		return nil
+	}
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return err
+	}
+	ip := ap.Addr().Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+		return errors.New("不允许连内部地址")
+	}
+	return nil
+}
+
+func (s *server) isTunnel(r *http.Request) bool {
+	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return r.ProtoMajor == 2 && r.Method == http.MethodPost && r.URL.Path == tunnelPath &&
+		subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
+}
+
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.isTunnel(r) {
+		s.tunnel(w, r)
+		return
+	}
+	// 没有凭证的请求一律按普通网页处理。
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, page)
+}
+
+func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
+	up := wire.NewReader(r.Body)
+	target, err := wire.ReadTarget(up)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	c, err := s.dialer.DialContext(ctx, "tcp", target)
+	cancel()
+	if err != nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	defer c.Close()
+	stop := context.AfterFunc(r.Context(), func() { c.Close() })
+	defer stop()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	if rc.Flush() != nil {
+		return
+	}
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		if _, err := pump(c, up, nil); err != nil {
+			c.Close()
+			return
+		}
+		c.(*net.TCPConn).CloseWrite()
+	}()
+	down := wire.NewWriter(w)
+	if _, err := pump(down, c, rc.Flush); err != nil {
+		panic(http.ErrAbortHandler)
+	}
+	if down.CloseWrite() != nil || rc.Flush() != nil {
+		return
+	}
+	// 等客户端也收完尾再结束这个请求，否则它会收到一个重置。
+	select {
+	case <-upDone:
+		rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		io.Copy(io.Discard, r.Body)
+	case <-time.After(halfCloseWait):
+	}
+}
+
+func runServer(args []string) {
+	f := flag.NewFlagSet("server", flag.ExitOnError)
+	listen := f.String("listen", ":8445", "监听地址")
+	cert := f.String("cert", "cert.pem", "证书")
+	key := f.String("key", "key.pem", "私钥")
+	cc := f.String("cc", "bbr", "拥塞控制")
+	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
+	allow := f.String("allow", "", "测试用：额外放行的内部地址，逗号分隔")
+	f.Parse(args)
+
+	s := &server{token: token(password()), allowed: map[string]bool{}}
+	for a := range strings.SplitSeq(*allow, ",") {
+		s.allowed[a] = a != ""
+	}
+	s.dialer = &net.Dialer{Control: s.check, KeepAlive: 30 * time.Second}
+	pair, err := tls.LoadX509KeyPair(*cert, *key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	lc := net.ListenConfig{Control: tune(*cc, *lowat)}
+	lc.SetMultipathTCP(false) // 开着的话，tune 里的发送缓冲上限传不到新连接上
+	ln, err := lc.Listen(context.Background(), "tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler:           s,
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12},
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       5 * time.Minute,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          250,
+			MaxReceiveBufferPerConnection: 8 << 20,
+			MaxReceiveBufferPerStream:     4 << 20,
+			SendPingTimeout:               30 * time.Second,
+			PingTimeout:                   15 * time.Second,
+		},
+	}
+	log.Printf("服务端已启动 %s", ln.Addr())
+	log.Fatal(srv.ServeTLS(ln, "", ""))
+}
+
+func runCert(args []string) {
+	f := flag.NewFlagSet("cert", flag.ExitOnError)
+	name := f.String("name", "localhost", "证书上的域名")
+	f.Parse(args)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: *name},
+		DNSNames: []string{*name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(0, 0, 14),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, t, t, &k.PublicKey, k)
+	if err != nil {
+		log.Fatal(err)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(k)
+	os.WriteFile("cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
+	os.WriteFile("key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
+	h := sha256.Sum256(der)
+	fmt.Println(hex.EncodeToString(h[:]))
+}
