@@ -205,35 +205,45 @@ func (s *shaper) take(now time.Time) ([][]byte, time.Duration) {
 }
 
 // pick 挑下一拍。第一拍固定用开头那拍；之后队里多就往后找装得多的。
-// 一份用完了就换一份接着走，新的一份要和原来的像：上行最大的记录差不多大。
+// 一份用完了，或者排队很多而这一份每拍装得太少，就换一份接着走。
+// 新的一份要和原来的同类：上行最大的记录差不多大。
 func (s *shaper) pick() int {
 	if s.n == 0 {
 		return 0
 	}
-	for try := 0; ; try++ {
-		if best, ok := s.look(); ok {
-			return best
-		}
+	best, score, room := s.look(s.rhythm, s.next)
+	slow := s.queued > crowded && room < s.queued/4
+	if room >= 0 && !slow {
+		return best
+	}
+	for try := 0; try < 6 || room < 0; try++ {
 		id := byte(rand.IntN(len(wire.Rhythms)))
-		if r := &wire.Rhythms[id]; try > 20 || id != s.id && r.Large == s.rhythm.Large {
-			s.id, s.rhythm, s.next = id, r, 1
+		r := &wire.Rhythms[id]
+		if r.Large != s.rhythm.Large && try < 50 {
+			continue
+		}
+		if b, v, n := s.look(r, 1+rand.IntN(len(r.Beats)-1)); room < 0 || v > score {
+			s.id, s.rhythm, best, score, room = id, r, b, v, n
 		}
 	}
+	return best
 }
 
-// look 从 next 起看几拍，返回最合适的一拍；这一份用完了返回 false。
-func (s *shaper) look() (best int, ok bool) {
-	beats, score := s.rhythm.Beats, 0.0
-	for i := s.next; i < min(s.next+beatLook+1, len(beats)); i++ {
-		b, n := &beats[i], 0
+const crowded = 3 << 10
+
+// look 在一份节奏里从 from 起看几拍，返回最合适的一拍、得分和它能装多少；这一份用完了的话容量是负数。
+func (s *shaper) look(r *wire.Rhythm, from int) (best int, score float64, room int) {
+	room = -1
+	for i := from; i < min(from+beatLook+1, len(r.Beats)); i++ {
+		b, n := &r.Beats[i], 0
 		for _, z := range b.Up {
 			if z > 40 {
 				n += z - recordCost - 9
 			}
 		}
 		v := float64(min(n, s.queued)) - 0.15*float64(max(0, n-s.queued)) - 0.005*float64(b.Size)
-		if !ok || v > score {
-			best, score, ok = i, v, true
+		if room < 0 || v > score {
+			best, score, room = i, v, n
 		}
 	}
 	return
