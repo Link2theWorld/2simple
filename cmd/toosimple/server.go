@@ -211,7 +211,7 @@ func runServer(args []string) {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
-	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 8 << 20, MaxUploadBufferPerStream: 4 << 20, IdleTimeout: srv.IdleTimeout}
+	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 16 << 20, MaxUploadBufferPerStream: 8 << 20, IdleTimeout: srv.IdleTimeout}
 	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
 		"h2": func(hs *http.Server, c *tls.Conn, h http.Handler) {
 			sc := newServConn(c)

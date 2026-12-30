@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"runtime/cgo"
+	"runtime/debug"
 	"sync"
 	"time"
 	"unsafe"
@@ -39,6 +40,10 @@ type appleConn struct {
 	rmu    sync.Mutex
 	left   []byte
 	err    error
+
+	lmu       sync.Mutex // 管下面几个
+	bad, dead bool
+	asked     time.Time
 }
 
 const (
@@ -46,7 +51,18 @@ const (
 	readSize  = 64 << 10
 )
 
+// 手机上内存紧，回收得勤一点。
+func init() { debug.SetGCPercent(40) }
+
+// connExtra 是一条连接上所有流一共最多多给多少窗口；手机上给网络扩展的内存很少，所以给得少。
+const connExtra = 5 << 20
+
+// secure 连上服务端并完成 TLS 握手。这里看不到连接的中间步骤，所以整个过程超过一秒才另开一条。
 func (c *client) secure(ctx context.Context) (net.Conn, error) {
+	return race(ctx, time.Second, c.secureOnce)
+}
+
+func (c *client) secureOnce(ctx context.Context) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(c.server)
 	if err != nil {
 		return nil, err
@@ -185,11 +201,26 @@ func (a *appleConn) Close() error {
 			a.rmu.Lock() // 等正在进行的读取退出
 			a.left, a.err = nil, net.ErrClosed
 			a.rmu.Unlock()
+			a.lmu.Lock()
+			a.dead = true
+			a.lmu.Unlock()
 			C.ts_free(a.p)
 			a.h.Delete()
 		}()
 	})
 	return nil
+}
+
+// lossy 看这条连接有没有明显的丢包，最多每 200 毫秒问一次系统。
+func (a *appleConn) lossy() bool {
+	a.lmu.Lock()
+	defer a.lmu.Unlock()
+	if a.bad || a.dead || time.Since(a.asked) < 200*time.Millisecond {
+		return a.bad
+	}
+	a.asked = time.Now()
+	a.bad = C.ts_lossy(a.p) != 0
+	return a.bad
 }
 
 func (a *appleConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }

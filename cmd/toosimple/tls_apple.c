@@ -4,13 +4,26 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <Network/Network.h>
 #include <Security/Security.h>
+#include <stdatomic.h>
 #include <string.h>
 
 extern void tsState(uintptr_t h, int state, int code);
 extern void tsRead(uintptr_t h, int n, int code);
 extern void tsSent(uintptr_t h, int code);
 
+// 统计结果回来得晚，连接可能已经释放了，所以单独放，谁最后用完谁释放。
+struct stats {
+	atomic_int refs;
+	atomic_ullong in, gap, out, again; // 收到、收到时前面有缺口、发出、重发，都是字节
+};
+
+static void drop(struct stats *s) {
+	if (atomic_fetch_sub(&s->refs, 1) == 1) free(s);
+}
+
 struct ts_conn {
+	struct stats *s;
+	nw_data_transfer_report_t report;
 	nw_connection_t c;
 	uintptr_t h;
 	size_t room;
@@ -32,6 +45,8 @@ ts_conn *ts_open(const char *host, const char *port, const char *name, const uin
 	t->room = room;
 	t->buf = malloc(room);
 	t->busy = dispatch_group_create();
+	t->s = calloc(1, sizeof *t->s);
+	atomic_init(&t->s->refs, 1);
 	bool pinned = pin != NULL;
 	if (pinned) memcpy(t->pin, pin, 32);
 	nw_parameters_t p = nw_parameters_create_secure_tcp(^(nw_protocol_options_t o) {
@@ -127,9 +142,29 @@ void ts_send(ts_conn *t, const void *p, size_t n) {
 	dispatch_release(d);
 }
 
+int ts_lossy(ts_conn *t) {
+	struct stats *s = t->s;
+	if (t->report) {
+		atomic_fetch_add(&s->refs, 1);
+		nw_data_transfer_report_collect(t->report, queue(), ^(nw_data_transfer_report_t r) {
+			atomic_fetch_add(&s->in, nw_data_transfer_report_get_received_transport_byte_count(r, NW_ALL_PATHS));
+			atomic_fetch_add(&s->gap, nw_data_transfer_report_get_received_transport_out_of_order_byte_count(r, NW_ALL_PATHS));
+			atomic_fetch_add(&s->out, nw_data_transfer_report_get_sent_transport_byte_count(r, NW_ALL_PATHS));
+			atomic_fetch_add(&s->again, nw_data_transfer_report_get_sent_transport_retransmitted_byte_count(r, NW_ALL_PATHS));
+			drop(s);
+		});
+		nw_release(t->report);
+	}
+	t->report = nw_connection_create_new_data_transfer_report(t->c);
+	unsigned long long in = s->in, gap = s->gap, out = s->out, again = s->again;
+	return (gap > 2800 && gap * 50 > in) || (again > 2800 && again * 50 > out);
+}
+
 void ts_cancel(ts_conn *t) { nw_connection_force_cancel(t->c); }
 
 void ts_free(ts_conn *t) {
+	if (t->report) nw_release(t->report);
+	drop(t->s);
 	nw_release(t->c);
 	dispatch_release(t->busy);
 	free(t->buf);

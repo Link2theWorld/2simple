@@ -13,6 +13,8 @@ func tune(cc string, lowat int) func(string, string, syscall.RawConn) error {
 			if cc != "" {
 				_ = unix.SetsockoptString(int(fd), unix.IPPROTO_TCP, unix.TCP_CONGESTION, cc)
 			}
+			// 小包丢了要反复重发时，间隔不要越翻越长
+			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_THIN_LINEAR_TIMEOUTS, 1)
 			if lowat > 0 {
 				_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, lowat<<10)
 			}

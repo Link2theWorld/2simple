@@ -16,10 +16,15 @@ import (
 
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
+// connExtra 是一条连接上所有流一共最多多给多少窗口。
+const connExtra = 30 << 20
+
 // secure 连上服务端并完成 TLS 握手。
 func (c *client) secure(ctx context.Context) (net.Conn, error) {
 	d := net.Dialer{Control: tune(c.cc, c.lowat), Timeout: 10 * time.Second}
-	raw, err := d.DialContext(ctx, "tcp", c.server)
+	raw, err := race(ctx, 250*time.Millisecond, func(ctx context.Context) (net.Conn, error) {
+		return d.DialContext(ctx, "tcp", c.server)
+	})
 	if err != nil {
 		return nil, err
 	}

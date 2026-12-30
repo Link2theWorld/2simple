@@ -31,6 +31,7 @@ type item struct {
 
 type shaper struct {
 	c      net.Conn
+	boost  *booster
 	hello  []byte // 开场的设置，跟第一批数据一起发；备用的连接在用到之前不出声
 	failed func()
 	wrote  func()
@@ -43,6 +44,7 @@ type shaper struct {
 	low    map[uint32]int // 每个流在 lo 里排着几个，保证同一个流不乱序
 	queued int
 	rush   bool
+	lossy  bool // 线路丢包：回应来得晚，不等它就发下一拍
 	closed bool
 
 	rhythm     *wire.Rhythm
@@ -54,7 +56,7 @@ type shaper struct {
 
 func newShaper(c net.Conn, hello []byte, wrote, failed func()) *shaper {
 	id := rand.IntN(len(wire.Rhythms))
-	s := &shaper{c: c, hello: hello, wrote: wrote, failed: failed, kick: make(chan struct{}, 1), low: map[uint32]int{},
+	s := &shaper{c: c, boost: newBooster(c), hello: hello, wrote: wrote, failed: failed, kick: make(chan struct{}, 1), low: map[uint32]int{},
 		rhythm: &wire.Rhythms[id], id: byte(id)}
 	s.room = sync.NewCond(&s.mu)
 	go s.loop()
@@ -133,6 +135,12 @@ func (s *shaper) got() {
 	}
 }
 
+func (s *shaper) setLossy(v bool) {
+	s.mu.Lock()
+	s.lossy = v
+	s.mu.Unlock()
+}
+
 func (s *shaper) backlog() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -156,6 +164,7 @@ func (s *shaper) loop() {
 				s.hello = nil
 			}
 			for _, r := range recs {
+				s.boost.note(len(r))
 				if _, err := s.c.Write(r); err != nil {
 					s.failed()
 					return
@@ -194,7 +203,7 @@ func (s *shaper) take(now time.Time) ([][]byte, time.Duration) {
 	}
 	if s.n > 0 {
 		due := s.last.Add(beatGap)
-		if s.gate.After(due) {
+		if s.gate.After(due) && !s.lossy {
 			due = s.gate
 		}
 		if d := due.Sub(now); d > 0 {

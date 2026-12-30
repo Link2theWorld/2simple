@@ -16,11 +16,15 @@ import (
 	"golang.org/x/net/http2/hpack"
 )
 
-// 这里只实现客户端用得到的那部分 HTTP/2。窗口等参数取常见的默认值：
-// 窗口给得大，用掉一半才补一次，大流量时上行几乎没有额外的小包。
+// 这里只实现客户端用得到的那部分 HTTP/2。窗口攒够一大段才补一次，大流量时上行几乎没有额外的小包。
+// 丢包时要等缺口补齐才轮到补窗口，所以窗口要比补的步子大得多，不然对方会停下来等。
 const (
+	connWindow   = 64 << 20
+	connStep     = 7680 << 10
 	streamWindow = 6 << 20
-	connWindow   = 15 << 20
+	streamStep   = 3 << 20
+	streamMore   = 5 << 20 // 应用读得快的流，每次补窗口时多给这么多
+	streamExtra  = 2 * streamMore
 	pingAfter    = 10 * time.Second // 发了东西却这么久没有任何回音，就问一声
 	pingWait     = 10 * time.Second
 )
@@ -34,7 +38,8 @@ type h2conn struct {
 	c  net.Conn
 	fr *http2.Framer
 
-	sh *shaper
+	sh   *shaper
+	wide widener
 
 	wmu  sync.Mutex // 管编码
 	wbuf bytes.Buffer
@@ -46,7 +51,8 @@ type h2conn struct {
 	streams    map[uint32]*h2stream
 	reserved   int // 占了名额、还没登记的流
 	opened     int // 一共开过多少流
-	limit      int // 开到这么多就不再接新的
+	limit      int // 开到这么多就不再接新的，线路丢包时放宽，见 quota
+	long       bool
 	born       time.Time
 	sendWin    int
 	peerWin    int
@@ -55,6 +61,7 @@ type h2conn struct {
 	draining   bool
 	err        error
 	unacked    int
+	extra      int // 所有流一共多给了多少窗口
 
 	lastRead, lastWrite atomic.Int64
 	busy                meter
@@ -69,6 +76,8 @@ type h2stream struct {
 	off    int
 	status int
 	recvd  int
+	extra  int // 多给了多少窗口
+	given  time.Time
 	total  int  // 上行一共写了多少
 	eof    bool // 对方发完了
 	sent   bool // 我们发完了
@@ -99,7 +108,7 @@ func (m *meter) add(n int) float64 {
 var frameBufs = sync.Pool{New: func() any { b := make([]byte, 0, 16<<10); return &b }}
 
 func newH2(c net.Conn) (*h2conn, error) {
-	h := &h2conn{c: c, born: time.Now(), limit: 10 + rand.IntN(9), next: 1, streams: map[uint32]*h2stream{},
+	h := &h2conn{c: c, wide: widener{raw: rawConn(c)}, born: time.Now(), limit: 10 + rand.IntN(9), next: 1, streams: map[uint32]*h2stream{},
 		sendWin: 65535, peerWin: 65535, maxFrame: 16 << 10, maxStreams: 100}
 	h.fr = http2.NewFramer(&h.wbuf, bufio.NewReaderSize(c, 32<<10))
 	h.fr.SetReuseFrames()
@@ -168,7 +177,7 @@ func (h *h2conn) watch() {
 	for now := range t.C {
 		h.mu.Lock()
 		dead, idle := h.err != nil, len(h.streams)+h.reserved == 0
-		drained := idle && (h.draining || h.opened >= h.limit && now.Sub(h.born) > minAge)
+		drained := idle && (h.draining || h.opened >= h.quota() && now.Sub(h.born) > minAge)
 		h.mu.Unlock()
 		if dead {
 			return
@@ -299,12 +308,13 @@ func (h *h2conn) onSettings(f *http2.SettingsFrame) {
 func (h *h2conn) onData(f *http2.DataFrame) {
 	n := int(f.Length)
 	h.busy.add(n)
+	h.wide.got(n)
 	h.mu.Lock()
 	// 整条连接的窗口收到就算用掉，免得几个不读数据的下载把别人也卡住；
 	// 每个流自己的窗口等应用真读走了才补。
 	h.unacked += n
 	give := 0
-	if h.unacked >= connWindow/2 {
+	if h.unacked >= connStep {
 		give, h.unacked = h.unacked, 0
 	}
 	if s := h.streams[f.StreamID]; s != nil {
@@ -357,7 +367,7 @@ func (h *h2conn) open(fields []hpack.HeaderField) (*h2stream, error) {
 		h.mu.Unlock()
 		return nil, h.err
 	}
-	s := &h2stream{h: h, id: h.next, win: h.peerWin}
+	s := &h2stream{h: h, id: h.next, win: h.peerWin, given: time.Now()}
 	s.cond = sync.NewCond(&h.mu)
 	h.next += 2
 	if h.next > 1<<30 {
@@ -462,8 +472,16 @@ func (s *h2stream) Read(p []byte) (int, error) {
 	}
 	s.recvd += n
 	give := 0
-	if s.recvd >= streamWindow/2 && !s.eof && s.err == nil {
+	if s.recvd >= streamStep && !s.eof && s.err == nil {
 		give, s.recvd = s.recvd, 0
+		now := time.Now()
+		// 读得快、又没积压，才多给：应用要是停下不读，最多就堆这么多
+		if now.Sub(s.given) < time.Second && len(s.bufs) < 64 && s.extra < streamExtra && h.extra < connExtra {
+			give += streamMore
+			s.extra += streamMore
+			h.extra += streamMore
+		}
+		s.given = now
 	}
 	h.mu.Unlock()
 	if give > 0 {
@@ -479,6 +497,8 @@ func (s *h2stream) Close() {
 	live := h.streams[s.id] == s
 	cancel := live && !(s.eof && s.sent)
 	delete(h.streams, s.id)
+	h.extra -= s.extra
+	s.extra = 0
 	if s.err == nil {
 		s.err = errConnClosed
 	}
@@ -501,6 +521,7 @@ type pool struct {
 	mu      sync.Mutex
 	conns   []*h2conn
 	dialing chan struct{} // 正在拨号时不为空，拨完关闭
+	lossy   time.Time     // 最近一次看到线路丢包
 	err     error
 }
 
@@ -510,12 +531,39 @@ const (
 	secondAfter = 3         // 第一条开过这么多流，就备好第二条
 	spareLimit  = 3         // 剩下的名额不多于这么多时，提前拨下一条
 	minAge      = 2 * time.Second
+	lossyFor    = time.Minute // 看到丢包之后，这么久都按丢包的线路对待
+	lossyMore   = 5           // 线路丢包时，一条连接能多接这么多倍的流
+	lossyConns  = 3           // 平时备两条
 )
+
+// look 查一下这条连接丢包多不多，并记下线路现在算不算丢包。
+func (h *h2conn) look(bad bool) (int, bool) {
+	now := lossyConn(h.c)
+	h.sh.setLossy(bad || now)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.long = bad || now
+	return len(h.streams) + h.reserved, now
+}
+
+// quota 一共能开多少流。线路丢包时，新连接要很久才能提起速度，所以多用一阵再换。要先锁 h.mu。
+func (h *h2conn) quota() int {
+	if h.long {
+		return h.limit * lossyMore
+	}
+	return h.limit
+}
 
 func (h *h2conn) used() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.opened
+}
+
+func (h *h2conn) full() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.opened == h.quota()
 }
 
 // spare 还能接几个新流；换得太勤没有意义，所以刚建好的连接先不算满。
@@ -525,7 +573,7 @@ func (h *h2conn) spare() int {
 	if h.err != nil || h.draining {
 		return -1
 	}
-	n := h.limit - h.opened
+	n := h.quota() - h.opened
 	if n <= 0 && time.Since(h.born) < minAge {
 		n = 1
 	}
@@ -535,14 +583,27 @@ func (h *h2conn) spare() int {
 	return min(n, h.maxStreams-len(h.streams)-h.reserved)
 }
 
+// most 平时备几条；线路丢包时多备几条，请求分开走。
+func (p *pool) most(bad bool) int {
+	if bad {
+		return max(p.max, lossyConns)
+	}
+	return p.max
+}
+
 func (p *pool) get(ctx context.Context) (*h2conn, error) {
 	for {
 		p.mu.Lock()
 		live := make([]*h2conn, 0, len(p.conns))
 		var best *h2conn
 		var load float64
-		open, left := 0, 0
+		open, left, fewest := 0, 0, 0
+		bad := time.Since(p.lossy) < lossyFor
 		for _, h := range p.conns {
+			active, now := h.look(bad)
+			if now {
+				p.lossy, bad = time.Now(), true
+			}
 			n := h.spare()
 			if n < 0 {
 				continue
@@ -554,20 +615,24 @@ func (p *pool) get(ctx context.Context) (*h2conn, error) {
 			open++
 			left += n
 			// 靠前的优先：后面的要明显更闲才选它
-			if l := h.busy.add(0) + float64(h.sh.backlog())*400; best == nil || (load > pickBytes && l < load/2) {
-				best, load = h, l
+			l := h.busy.add(0) + float64(h.sh.backlog())*400
+			switch {
+			case best == nil || load > pickBytes && l < load/2 && !bad:
+				best, load, fewest = h, l, active
+			case bad && active < fewest: // 分开走，一条上的缺口不会挡住所有请求
+				best, load, fewest = h, l, active
 			}
 		}
 		p.conns = live
 		wait := p.dialing
-		if wait == nil && (open == 0 || open < p.max && (load > busyBytes || left <= spareLimit || best.used() >= secondAfter)) {
+		if wait == nil && (open == 0 || open < p.most(bad) && (load > busyBytes || left <= spareLimit || best.used() >= secondAfter)) {
 			wait = make(chan struct{})
 			p.dialing = wait
 			go p.connect(wait)
 		}
 		p.mu.Unlock()
 		if best != nil && best.reserve() {
-			if best.used() == best.limit {
+			if best.full() {
 				time.AfterFunc(minAge-time.Since(best.born), p.refill)
 			}
 			return best, nil

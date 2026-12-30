@@ -18,6 +18,7 @@ type servConn struct {
 	ok atomic.Bool // 有请求通过了凭证检查，之前不理会“请回应”
 
 	early []byte // 客户端最先发来的几个字节
+	wide  widener
 
 	// 读：只在旁边看，原样交给标准库，它会跳过不认识的帧
 	skip  int
@@ -40,6 +41,7 @@ type servConn struct {
 	budget int
 	asks   [][2]byte
 	recent int // 最近发了多少真数据
+	boost  *booster
 	since  time.Time
 }
 
@@ -55,7 +57,7 @@ const holdFor = 5 * time.Millisecond
 type connKey struct{}
 
 func newServConn(c *tls.Conn) *servConn {
-	return &servConn{Conn: c, skip: 24, owed: map[uint32]uint32{}, budget: padBudget}
+	return &servConn{Conn: c, wide: widener{raw: rawConn(c)}, boost: newBooster(c), skip: 24, owed: map[uint32]uint32{}, budget: padBudget}
 }
 
 // wait 等客户端先开口，之后才轮到我们发设置。
@@ -76,6 +78,7 @@ func (c *servConn) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	n, err := c.Conn.Read(p)
+	c.wide.got(n)
 	c.watch(p[:n])
 	return n, err
 }
@@ -173,6 +176,7 @@ func (c *servConn) send(p []byte) error {
 	c.recent += len(p)
 	c.total += len(p)
 	c.budget += len(p) / 10
+	c.boost.note(len(p))
 	for len(p) > 0 {
 		n := len(p)
 		if c.small && c.total < smallUntil {
