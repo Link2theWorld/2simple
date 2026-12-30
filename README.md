@@ -1,102 +1,161 @@
-# Too Simple
+# Too Simple: an encrypted transport protocol over TLS and HTTP/2
 
-一个实验中的加密传输协议。每条连接就是一个普通的 HTTP/2 请求：请求正文是上行，响应正文是下行，外面由 TLS 加密。
+**English** | [普通话](README_zh.md)
 
-**现在只是验证版，格式随时会变，没有经过安全审计，不要用在正式环境。**
+Too Simple is an experimental, open-source **encrypted transport protocol** written in Go. It carries TCP connections through an encrypted tunnel: each connection is one ordinary HTTP/2 request, with the request body going up, the response body coming down, and TLS encrypting everything in between. The client opens a local SOCKS5 port, so existing applications can use the tunnel without changes.
 
-## 有什么
+> **Status: prototype.** The wire format can change at any time and the code has not had a security audit. Do not use it in production.
 
-| 目录 | 内容 |
+## Features
+
+- **Standard encryption.** TLS 1.2 or later, normally TLS 1.3. No home-made ciphers.
+- **Certificate checks.** Regular CA validation, or SHA-256 certificate pinning for self-signed certificates.
+- **Multiplexing.** Many TCP streams share a few HTTP/2 connections.
+- **Holds up on lossy links.** Restarts BBR when it underestimates the link, keeps large flow-control windows, and spreads requests over several connections.
+- **Small.** One Go binary is both server and client. On Apple devices the client can use the system TLS stack (`Network.framework`) instead.
+
+## How it works
+
+```mermaid
+flowchart LR
+  A[Application] -->|SOCKS5| B[Too Simple client]
+  B -->|HTTP/2 over TLS| C[Too Simple server]
+  C -->|TCP| D[Destination]
+```
+
+1. The application connects to the local SOCKS5 port.
+2. The client sends an authenticated HTTP/2 `POST` to the server and puts the destination address in a request header.
+3. The server connects to the destination and relays data in both directions until each side closes.
+
+## Encryption and authentication
+
+| Part | What it uses |
 |---|---|
-| `wire/` | 帧格式、握手字典、节奏表和单元测试 |
-| `cmd/toosimple/` | 服务端和客户端（Go） |
-| `cmd/tsbench/`、`test/` | 测试工具和脚本 |
+| Encryption and integrity | TLS, between client and server |
+| Server identity | CA-signed certificate, or a pinned SHA-256 fingerprint |
+| Client identity | A token derived from a shared password with HMAC-SHA256, sent inside TLS and compared in constant time |
 
-## 试一下
+Encryption covers the path between the client and the server. Traffic from the server to the destination is only encrypted if the application encrypts it, for example with HTTPS. The password is not stretched, so use a long random one.
 
-需要 Go 1.27；苹果客户端另外需要 Xcode。
+## Quick start
+
+You need Go 1.27. The Apple client also needs Xcode.
 
 ```bash
+git clone https://github.com/Link2theWorld/too-simple.git
+cd too-simple
 go build -o bin/ ./cmd/...
 ```
 
-在服务端的机器上生成测试用的自签证书，记下打印出来的指纹，再启动。密码自己定，至少 16 个字符：
+On the server, create a self-signed test certificate (valid for 14 days) and note the fingerprint it prints:
 
 ```bash
 bin/toosimple cert
 ```
 
-```bash
-TS_PASSWORD='换成你的密码' bin/toosimple server -listen :8445
-```
-
-在客户端的机器上启动，本地会开一个 SOCKS5 入口 `127.0.0.1:1090`：
+Start the server with a password of at least 16 characters:
 
 ```bash
-TS_PASSWORD='换成你的密码' bin/toosimple client -server 主机:8445 -pin 证书指纹
+TS_PASSWORD='your-long-random-password' bin/toosimple server -listen :8445
 ```
 
-苹果电脑上可以改用系统自带的 TLS（`Network.framework`），其余代码相同，用法也相同：
+On the client machine, start the client. It opens a SOCKS5 port at `127.0.0.1:1090`:
+
+```bash
+TS_PASSWORD='your-long-random-password' bin/toosimple client -server HOST:8445 -pin FINGERPRINT
+```
+
+With a CA-signed certificate, pass `-cert` and `-key` to the server, and `-name your.domain` instead of `-pin` to the client.
+
+Check that it works:
+
+```bash
+curl --proxy socks5h://127.0.0.1:1090 https://example.com
+```
+
+To use the system TLS stack on a Mac, build the client with a tag. Usage stays the same:
 
 ```bash
 go build -tags appletls -o bin/ts-apple ./cmd/toosimple
 ```
 
-## 格式
+## Protocol format
 
-客户端发一个带凭证的 `POST`，目标地址编码后放在请求头里：
-
-```
-地址长度(1) 主机:端口 数据长度(2) 数据 填充
-```
-
-两个方向的正文都由帧组成：
+The client sends an authenticated `POST`. The destination is encoded in a request header:
 
 ```
-数据长度(2) 填充长度(2) 数据 填充
+address length (1) | host:port | data length (2) | data | padding
 ```
 
-- 数据长度为 0 的帧表示这个方向正常结束。没见到它就断开，算意外中断。
-- 每个方向的前 8 帧带随机长度的填充，之后不再填充。
-- 上行的第一帧如果是一次 TLS 握手，会用两端都有的字典 `wire/hello.dict` 压缩，数据长度的最高位标成 1。
+Both bodies are sequences of frames:
 
-### 收发节奏
+```
+data length (2) | padding length (2) | data | padding
+```
 
-小数据不是来一点发一点，而是按节奏表 `wire/rhythm.bin` 一拍一拍地发。一拍写明上行发哪几段、下行回哪几段；一拍发完，等到有回应或者过了大约 50 毫秒，再发下一拍。大流量不走节奏表，直接发。
+- A frame with data length 0 ends that direction cleanly. A connection that closes without one was cut off.
+- The first 8 frames in each direction carry padding of random length. Later frames carry none.
+- If the first upstream frame is a TLS handshake, it is compressed with a dictionary both sides have (`wire/hello.dict`), and the top bit of the data length is set.
 
-为此多用了两种 HTTP/2 帧，不认识的一方会按规范跳过：
+### Send schedule
 
-| 类型 | 内容 |
+Small writes are sent in beats that follow a shared table, `wire/rhythm.bin`. A beat lists the segments to send upstream and the segments to return. The next beat starts when a response arrives or after about 50 ms. Bulk transfers skip the table and are sent directly.
+
+This adds two HTTP/2 frame types. Peers that do not know them ignore them, as the HTTP/2 specification requires:
+
+| Type | Content |
 |---|---|
-| `0xfa` | 填充，全是 0 |
-| `0xfb` | 请对方按节奏表的某一拍回应：第几份(1) 第几拍(1) |
+| `0xfa` | Padding, all zeros |
+| `0xfb` | Asks the peer to answer with a given beat: table number (1), beat number (1) |
 
-服务端只在凭证正确之后才理会 `0xfb`。每条连接的填充有上限：300 KB，加上真实下行数据的一成。
+The server only acts on `0xfb` after the credentials check out. Padding per connection is limited to 300 KB plus one tenth of the real downstream data.
 
-代价：很多小连接同时打开时，会多等几十到三百毫秒；浏览网页时多用约三分之一流量；大文件几乎不受影响。
+The cost: opening many small connections at once takes tens to 300 milliseconds longer, and web browsing uses about a third more traffic. Large downloads are barely affected.
 
-### 连接
+### Connections
 
-客户端平时备着两条连接，`-conns` 是上限。每条接过十几个请求就不再接新的，下一条提前备好。空闲时不发心跳。
+The client normally keeps two connections ready; `-conns` sets the limit. After ten to twenty requests a connection takes no new ones, and its replacement is prepared in advance. Idle connections send no heartbeats.
 
-### 线路丢包时
+## Performance on lossy networks
 
-- **重新提速**（发送的一端是 Linux，并且 `sysctl net.ipv4.tcp_available_congestion_control` 能看到 `bbr`）：BBR 只在连接开头快速提速一次，那时碰上丢包就会把线路估得太慢。大流量时发现速度还在慢慢往上爬，或者小文件突然要发而估计的速度偏低，就让它重新提速；来回时间明显变长时停手。
-- **放大接收缓冲**（接收的一端是 Linux）：收到的数据够多之后一次放大，缺口没补上时对方不会被挡住。
-- **窗口留足**：HTTP/2 窗口比补窗口的步子大得多，晚补一两次不会让对方停下来。
-- **分开走**：客户端看到丢包后，请求分到最多三条连接上，每条多用一阵再换，发下一拍时不等回应。
-- **另开一条**：四分之一秒还没连上，就再连一次，用先成功的。
+- **BBR restart** (sender on Linux with `bbr` listed in `net.ipv4.tcp_available_congestion_control`): BBR speeds up quickly only once, at the start of a connection, and packet loss at that moment makes it underestimate the link. When throughput is still creeping up, Too Simple restarts that phase. It backs off when round-trip time clearly rises.
+- **Larger receive buffer** (receiver on Linux): grown once enough data has arrived, so a gap does not stall the sender.
+- **Large HTTP/2 windows**: a late window update does not stop the other side.
+- **Several connections**: after detecting loss, the client spreads requests over up to three connections and stops waiting for a response between beats.
+- **Second attempt**: if a connection is not up within a quarter of a second, the client starts another and uses whichever succeeds first. The Apple client waits one second.
 
-从客户端往外传时，速度由客户端的系统决定。苹果和 Windows 没有 BBR，丢包时上传会慢很多。
+Upload speed depends on the client's operating system. Apple systems and Windows have no BBR here, so uploads slow down much more under packet loss.
 
-服务端默认拒绝连接内部地址。没有凭证的请求一律按普通网页处理。
+## Limitations
 
-## 还没做
+- TCP only, no UDP.
+- The local SOCKS5 port has no password. Keep it on the local machine.
+- No traffic statistics, multiple users or configuration files.
+- The server refuses to connect to internal addresses by default. Requests without valid credentials get an ordinary web page.
+- Tested on Linux and macOS. It also compiles for Windows but has not been tested there.
 
-- 只支持 TCP，不支持 UDP。
-- 本地入口没有密码，只应监听本机。
-- 没有流量统计、多用户和配置文件。
+## FAQ
 
-## 许可
+**Is Too Simple a new encryption algorithm?**
+No. It is a transport protocol. Encryption comes from TLS; Too Simple defines how connections are carried, framed and scheduled inside it.
+
+**How is it different from a plain TLS tunnel?**
+A plain TLS tunnel usually opens one TLS connection per TCP connection. Too Simple multiplexes them over HTTP/2, so most new connections skip the TCP and TLS handshakes.
+
+**Which applications can use it?**
+Any application that supports a SOCKS5 proxy and uses TCP.
+
+**Can I rely on it for sensitive data?**
+Not yet. It is a prototype without a security audit.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `wire/` | Frame format, handshake dictionary, send schedule and unit tests |
+| `cmd/toosimple/` | Server and client |
+| `cmd/tsbench/`, `test/` | Benchmark tool and test scripts |
+
+## License
 
 [GPL-3.0](LICENSE)
