@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -33,8 +34,10 @@ type h2conn struct {
 	c  net.Conn
 	fr *http2.Framer
 
-	wmu  sync.Mutex // 管写
-	bw   *bufio.Writer
+	sh *shaper
+
+	wmu  sync.Mutex // 管编码
+	wbuf bytes.Buffer
 	henc *hpack.Encoder
 	hbuf bytes.Buffer
 	next uint32
@@ -42,6 +45,9 @@ type h2conn struct {
 	mu         sync.Mutex // 管下面这些和每个流的状态
 	streams    map[uint32]*h2stream
 	reserved   int // 占了名额、还没登记的流
+	opened     int // 一共开过多少流
+	limit      int // 开到这么多就不再接新的
+	born       time.Time
 	sendWin    int
 	peerWin    int
 	maxFrame   int
@@ -63,6 +69,7 @@ type h2stream struct {
 	off    int
 	status int
 	recvd  int
+	total  int  // 上行一共写了多少
 	eof    bool // 对方发完了
 	sent   bool // 我们发完了
 	err    error
@@ -92,47 +99,48 @@ func (m *meter) add(n int) float64 {
 var frameBufs = sync.Pool{New: func() any { b := make([]byte, 0, 16<<10); return &b }}
 
 func newH2(c net.Conn) (*h2conn, error) {
-	h := &h2conn{c: c, bw: bufio.NewWriterSize(c, 32<<10), next: 1, streams: map[uint32]*h2stream{},
+	h := &h2conn{c: c, born: time.Now(), limit: 10 + rand.IntN(9), next: 1, streams: map[uint32]*h2stream{},
 		sendWin: 65535, peerWin: 65535, maxFrame: 16 << 10, maxStreams: 100}
-	h.fr = http2.NewFramer(h.bw, bufio.NewReaderSize(c, 32<<10))
+	h.fr = http2.NewFramer(&h.wbuf, bufio.NewReaderSize(c, 32<<10))
 	h.fr.SetReuseFrames()
 	h.fr.SetMaxReadFrameSize(16 << 10)
 	h.fr.ReadMetaHeaders = hpack.NewDecoder(64<<10, nil)
 	h.fr.MaxHeaderListSize = 256 << 10
 	h.henc = hpack.NewEncoder(&h.hbuf)
-	h.bw.WriteString(http2.ClientPreface)
+	h.wbuf.WriteString(http2.ClientPreface)
 	h.fr.WriteSettings(
 		http2.Setting{ID: http2.SettingHeaderTableSize, Val: 64 << 10},
 		http2.Setting{ID: http2.SettingEnablePush, Val: 0},
 		http2.Setting{ID: http2.SettingInitialWindowSize, Val: streamWindow},
 		http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: 256 << 10})
 	h.fr.WriteWindowUpdate(0, connWindow-65535)
-	if err := h.bw.Flush(); err != nil {
-		return nil, err
-	}
+	hello := bytes.Clone(h.wbuf.Bytes())
+	h.wbuf.Reset()
 	now := time.Now().UnixNano()
 	h.lastRead.Store(now)
 	h.lastWrite.Store(now)
+	h.sh = newShaper(c, hello, func() { h.lastWrite.Store(time.Now().UnixNano()) }, func() { h.fail(errConnClosed) })
 	go h.readLoop()
 	go h.watch()
 	return h, nil
 }
 
-// flush 在拿着 wmu 时调用。
-func (h *h2conn) flush() error {
-	err := h.bw.Flush()
-	h.lastWrite.Store(time.Now().UnixNano())
-	if err != nil {
-		go h.fail(errConnClosed)
-	}
-	return err
-}
-
+// control 马上发一个控制帧。
 func (h *h2conn) control(f func()) {
 	h.wmu.Lock()
 	defer h.wmu.Unlock()
 	f()
-	h.flush()
+	h.sh.control(h.wbuf.Bytes())
+	h.wbuf.Reset()
+}
+
+// reset 取消一个流，排在它已有的数据后面。
+func (h *h2conn) reset(id uint32, code http2.ErrCode) {
+	h.wmu.Lock()
+	defer h.wmu.Unlock()
+	h.fr.WriteRSTStream(id, code)
+	h.sh.frame(id, h.wbuf.Bytes())
+	h.wbuf.Reset()
 }
 
 func (h *h2conn) fail(err error) {
@@ -148,6 +156,7 @@ func (h *h2conn) fail(err error) {
 		s.cond.Broadcast()
 	}
 	h.mu.Unlock()
+	h.sh.close()
 	h.c.Close()
 }
 
@@ -159,7 +168,7 @@ func (h *h2conn) watch() {
 	for now := range t.C {
 		h.mu.Lock()
 		dead, idle := h.err != nil, len(h.streams)+h.reserved == 0
-		drained := h.draining && idle
+		drained := idle && (h.draining || h.opened >= h.limit && now.Sub(h.born) > minAge)
 		h.mu.Unlock()
 		if dead {
 			return
@@ -191,7 +200,7 @@ func (h *h2conn) readLoop() {
 			var se http2.StreamError
 			if errors.As(err, &se) {
 				h.end(se.StreamID, errReset)
-				h.control(func() { h.fr.WriteRSTStream(se.StreamID, se.Code) })
+				h.reset(se.StreamID, se.Code)
 				continue
 			}
 			h.fail(errConnClosed)
@@ -201,6 +210,9 @@ func (h *h2conn) readLoop() {
 		switch f := f.(type) {
 		case *http2.DataFrame:
 			h.onData(f)
+			h.sh.got()
+		case *http2.UnknownFrame:
+			h.sh.got()
 		case *http2.MetaHeadersFrame:
 			h.mu.Lock()
 			if s := h.streams[f.StreamID]; s != nil {
@@ -331,6 +343,7 @@ func (h *h2conn) reserve() bool {
 		return false
 	}
 	h.reserved++
+	h.opened++
 	return true
 }
 
@@ -367,7 +380,9 @@ func (h *h2conn) open(fields []hpack.HeaderField) (*h2stream, error) {
 			h.fr.WriteContinuation(s.id, len(b) == 0, p)
 		}
 	}
-	return s, h.flush()
+	h.sh.frame(0, h.wbuf.Bytes())
+	h.wbuf.Reset()
+	return s, nil
 }
 
 func (s *h2stream) Write(p []byte) (int, error) { return s.write(p, false) }
@@ -397,11 +412,8 @@ func (s *h2stream) write(p []byte, last bool) (int, error) {
 			s.sent = true
 		}
 		h.mu.Unlock()
-		h.wmu.Lock()
-		h.fr.WriteData(s.id, end, p[:n])
-		err := h.flush()
-		h.wmu.Unlock()
-		if err != nil {
+		s.total += n
+		if err := h.sh.data(s.id, p[:n], end, s.total > rushQueue); err != nil {
 			return total, err
 		}
 		h.busy.add(n)
@@ -477,11 +489,12 @@ func (s *h2stream) Close() {
 	s.cond.Broadcast()
 	h.mu.Unlock()
 	if cancel {
-		h.control(func() { h.fr.WriteRSTStream(s.id, http2.ErrCodeCancel) })
+		h.reset(s.id, http2.ErrCodeCancel)
 	}
 }
 
-// pool 平时只用一条连接；它忙着传大流量时，才另开一条给新请求用。
+// pool 平时备着两条连接，靠前的忙不过来时用第二条。每条连接开过十几个流就不再接新的，
+// 下一条提前在后台拨好。
 type pool struct {
 	dial    func(context.Context) (*h2conn, error)
 	max     int
@@ -491,7 +504,36 @@ type pool struct {
 	err     error
 }
 
-const busyBytes = 512 << 10
+const (
+	busyBytes   = 512 << 10
+	pickBytes   = 100 << 10 // 第一条的积压超过这么多，才考虑换到更闲的一条
+	secondAfter = 3         // 第一条开过这么多流，就备好第二条
+	spareLimit  = 3         // 剩下的名额不多于这么多时，提前拨下一条
+	minAge      = 2 * time.Second
+)
+
+func (h *h2conn) used() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.opened
+}
+
+// spare 还能接几个新流；换得太勤没有意义，所以刚建好的连接先不算满。
+func (h *h2conn) spare() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.err != nil || h.draining {
+		return -1
+	}
+	n := h.limit - h.opened
+	if n <= 0 && time.Since(h.born) < minAge {
+		n = 1
+	}
+	if n <= 0 {
+		return 0
+	}
+	return min(n, h.maxStreams-len(h.streams)-h.reserved)
+}
 
 func (p *pool) get(ctx context.Context) (*h2conn, error) {
 	for {
@@ -499,37 +541,39 @@ func (p *pool) get(ctx context.Context) (*h2conn, error) {
 		live := make([]*h2conn, 0, len(p.conns))
 		var best *h2conn
 		var load float64
+		open, left := 0, 0
 		for _, h := range p.conns {
-			h.mu.Lock()
-			gone := h.err != nil || h.draining
-			h.mu.Unlock()
-			if gone {
+			n := h.spare()
+			if n < 0 {
 				continue
 			}
 			live = append(live, h)
+			if n == 0 {
+				continue
+			}
+			open++
+			left += n
 			// 靠前的优先：后面的要明显更闲才选它
-			if l := h.busy.add(0); best == nil || (load > busyBytes && l < load/2) {
+			if l := h.busy.add(0) + float64(h.sh.backlog())*400; best == nil || (load > pickBytes && l < load/2) {
 				best, load = h, l
 			}
 		}
 		p.conns = live
 		wait := p.dialing
-		if wait == nil && len(live) < p.max && (best == nil || load > busyBytes) {
+		if wait == nil && (open == 0 || open < p.max && (load > busyBytes || left <= spareLimit || best.used() >= secondAfter)) {
 			wait = make(chan struct{})
 			p.dialing = wait
 			go p.connect(wait)
 		}
 		p.mu.Unlock()
 		if best != nil && best.reserve() {
+			if best.used() == best.limit {
+				time.AfterFunc(minAge-time.Since(best.born), p.refill)
+			}
 			return best, nil
 		}
-		for _, h := range live {
-			if h != best && h.reserve() {
-				return h, nil
-			}
-		}
 		if wait == nil {
-			return nil, errors.New("连接都满了")
+			continue // 刚好被别人占满，重新挑
 		}
 		select {
 		case <-wait:
@@ -542,6 +586,21 @@ func (p *pool) get(ctx context.Context) (*h2conn, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+}
+
+// refill 在名额用完之后先备好下一条，免得下次要用时才拨号。
+func (p *pool) refill() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, h := range p.conns {
+		if h.spare() > 0 {
+			return
+		}
+	}
+	if p.dialing == nil {
+		p.dialing = make(chan struct{})
+		go p.connect(p.dialing)
 	}
 }
 

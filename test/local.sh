@@ -10,8 +10,8 @@ W=$(mktemp -d); cd "$W"; umask 077
 export TS_PASSWORD=$(openssl rand -hex 16); PIN=$("$B/toosimple-$S" cert)
 "$B/tsbench-$S" serve 127.0.0.1:$sink & p1=$!
 "$B/toosimple-$S" server -listen 127.0.0.1:$srv -allow 127.0.0.1:$sink 2>srv.log & p2=$!
-if [ "$kind" = go ]; then "$B/toosimple-$S" client -server 127.0.0.1:$srv -pin "$PIN" -listen 127.0.0.1:$sock 2>cli.log & p3=$!
-else "$B/ts-apple" $sock https://localhost:$srv "$PIN" 2>cli.log & p3=$!; fi
+if [ "$kind" = go ]; then C="$B/toosimple-$S"; else C="$B/ts-apple"; fi
+"$C" client -server 127.0.0.1:$srv -pin "$PIN" -listen 127.0.0.1:$sock 2>cli.log & p3=$!
 trap 'kill $p1 $p2 $p3 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
 sleep 1
 t() { m=$1; shift; timeout 25 "$B/tsbench-$S" $m -socks 127.0.0.1:$sock -target 127.0.0.1:$sink "$@" 2>&1 | tail -4; }

@@ -3,9 +3,10 @@
 // 一条隧道就是一个 HTTP/2 的 POST：请求正文是上行，响应正文是下行，两边都由帧组成。
 //
 //	帧：数据长度(2) 填充长度(2) 数据 填充
+//	数据长度的最高位是 1，表示数据用字典压缩过，见 pack；只有上行的第一帧会这样。
 //	数据长度为 0 的帧表示这个方向正常结束；没见到它就断了，算意外中断。
 //
-// 目标地址和应用最早的一段数据编码后放在请求头里，见 Hello。
+// 目标地址编码后放在请求头里，见 Hello；也可以把应用最早的一段数据一起放进去。
 //
 // 每个方向开头的几帧带随机长度的填充，之后填充长度都是 0。
 package wire
@@ -37,32 +38,25 @@ func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
 // NewRequestWriter 给上行用，和 NewWriter 只差填充的长短。
 func NewRequestWriter(w io.Writer) *Writer { return &Writer{w: w, up: true} }
 
-// RequestSize 随机给出一个普通网页请求的大小：多数几十到一百多字节，少数几百。
-func RequestSize() int {
-	switch r := rand.IntN(20); {
-	case r < 12:
-		return 45 + rand.IntN(70)
-	case r < 17:
-		return 110 + rand.IntN(270)
-	default:
-		return 380 + rand.IntN(330)
-	}
-}
-
 func (w *Writer) frame(d []byte) error {
-	pad := 0
+	pad, flag := 0, 0
+	if w.up && w.n == 0 && len(d) >= packMin && len(d) <= packMax {
+		if c := pack(d); len(c) < len(d)*19/20 {
+			d, flag = c, packFlag
+		}
+	}
 	if w.n < PaddedFrames {
 		w.n++
 		switch {
-		case w.up && len(d) < 512:
-			pad = rand.IntN(120)
+		case w.up: // 上行的长短由节奏表管
+			pad = rand.IntN(16)
 		case len(d) < 512:
 			pad = 128 + rand.IntN(maxPad-128)
 		default:
 			pad = rand.IntN(256)
 		}
 	}
-	w.buf = binary.BigEndian.AppendUint16(w.buf[:0], uint16(len(d)))
+	w.buf = binary.BigEndian.AppendUint16(w.buf[:0], uint16(len(d)|flag))
 	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(pad))
 	w.buf = append(w.buf, d...)
 	w.buf = append(w.buf, make([]byte, pad)...)
@@ -97,6 +91,7 @@ type Reader struct {
 	data int
 	pad  int
 	end  bool
+	buf  []byte // 解压出来、还没读走的
 }
 
 func NewReader(r io.Reader) *Reader { return &Reader{r: r} }
@@ -104,6 +99,11 @@ func NewReader(r io.Reader) *Reader { return &Reader{r: r} }
 func (r *Reader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if len(r.buf) > 0 {
+		n := copy(p, r.buf)
+		r.buf = r.buf[n:]
+		return n, nil
 	}
 	for r.data == 0 {
 		if r.pad > 0 {
@@ -122,10 +122,26 @@ func (r *Reader) Read(p []byte) (int, error) {
 		}
 		r.data = int(binary.BigEndian.Uint16(h[0:]))
 		r.pad = int(binary.BigEndian.Uint16(h[2:]))
-		if r.data > MaxData || r.pad > maxPad {
+		packed := r.data&packFlag != 0
+		r.data &^= packFlag
+		if r.data > MaxData || r.pad > maxPad || packed && (r.data == 0 || r.data > packMax) {
 			return 0, errors.New("帧格式不对")
 		}
 		r.end = r.data == 0
+		if packed {
+			b := make([]byte, r.data)
+			if _, err := io.ReadFull(r.r, b); err != nil {
+				return 0, noEOF(err)
+			}
+			r.data = 0
+			var err error
+			if r.buf, err = unpack(b); err != nil {
+				return 0, err
+			}
+			n := copy(p, r.buf)
+			r.buf = r.buf[n:]
+			return n, nil
+		}
 	}
 	n, err := r.r.Read(p[:min(len(p), r.data)])
 	r.data -= n
@@ -153,7 +169,7 @@ func Hello(target string, early []byte) (string, error) {
 	b := append([]byte{byte(len(target))}, target...)
 	b = binary.BigEndian.AppendUint16(b, uint16(len(early)))
 	b = append(b, early...)
-	b = append(b, make([]byte, rand.IntN(60))...)
+	b = append(b, make([]byte, rand.IntN(8))...)
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 

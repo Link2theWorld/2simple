@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -19,7 +18,6 @@ import (
 	"io"
 	"log"
 	"math/big"
-	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -72,8 +70,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	h.Set("Vary", "Accept-Encoding, Origin")
-	h.Set("X-Request-Id", randomText(16+mrand.IntN(400)))
 	if s.isTunnel(r) {
+		if c, ok := r.Context().Value(connKey{}).(*servConn); ok {
+			c.allow()
+		}
 		s.tunnel(w, r)
 		return
 	}
@@ -86,10 +86,25 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, page)
 }
 
-func randomText(n int) string {
-	b := make([]byte, n)
-	rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)[:n]
+// gather 读到的一段比较长时，多等一小会儿，把紧跟着的也凑进来，少发零碎的记录。
+type gather struct{ net.Conn }
+
+func (g gather) Read(p []byte) (int, error) {
+	p = p[:min(len(p), wire.MaxData)]
+	n, err := g.Conn.Read(p)
+	if err != nil || n < 1200 || n == len(p) {
+		return n, err
+	}
+	g.SetReadDeadline(time.Now().Add(gatherWait))
+	defer g.SetReadDeadline(time.Time{})
+	for n < len(p) {
+		m, err := g.Conn.Read(p[n:])
+		n += m
+		if err != nil {
+			break // 真出错的话下次读还会再报
+		}
+	}
+	return n, nil
 }
 
 func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
@@ -124,9 +139,6 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
-	if rc.Flush() != nil {
-		return
-	}
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
@@ -137,7 +149,23 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		c.(*net.TCPConn).CloseWrite()
 	}()
 	down := wire.NewWriter(w)
-	if _, err := pump(down, c, rc.Flush); err != nil {
+	// 等一小会儿，让响应头和第一段数据一起走；对方一直不说话就先把响应头发出去。
+	first := make([]byte, 4<<10)
+	c.SetReadDeadline(time.Now().Add(headerWait))
+	n, err := c.Read(first)
+	c.SetReadDeadline(time.Time{})
+	if n > 0 {
+		if _, err := down.Write(first[:n]); err != nil {
+			return
+		}
+	}
+	if rc.Flush() != nil {
+		return
+	}
+	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		_, err = pump(down, gather{c}, rc.Flush)
+	}
+	if err != nil && err != io.EOF {
 		panic(http.ErrAbortHandler)
 	}
 	if down.CloseWrite() != nil || rc.Flush() != nil {
@@ -179,14 +207,18 @@ func runServer(args []string) {
 	}
 	srv := &http.Server{
 		Handler:           s,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, DynamicRecordSizingDisabled: true},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
 	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 8 << 20, MaxUploadBufferPerStream: 4 << 20, IdleTimeout: srv.IdleTimeout}
 	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
 		"h2": func(hs *http.Server, c *tls.Conn, h http.Handler) {
-			h2.ServeConn(&lazyWindow{Conn: c}, &http2.ServeConnOpts{BaseConfig: hs, Handler: h})
+			sc := newServConn(c)
+			if sc.wait(hs.IdleTimeout) != nil {
+				return
+			}
+			h2.ServeConn(sc, &http2.ServeConnOpts{BaseConfig: hs, Handler: h, Context: context.WithValue(context.Background(), connKey{}, sc)})
 		},
 	}
 	log.Printf("服务端已启动 %s", ln.Addr())

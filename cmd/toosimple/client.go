@@ -2,12 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -15,47 +12,26 @@ import (
 	"strconv"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2/hpack"
 
 	"toosimple/wire"
 )
 
 type client struct {
-	server, name, pin string
-	dialer            *net.Dialer
-	headers           []hpack.HeaderField
-	pool              pool
+	server, name, pin, cc string
+	lowat                 int
+	headers               []hpack.HeaderField
+	pool                  pool
 }
 
 func (c *client) dial(ctx context.Context) (*h2conn, error) {
-	raw, err := c.dialer.DialContext(ctx, "tcp", c.server)
+	t, err := c.secure(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conf := &utls.Config{ServerName: c.name}
-	if c.pin != "" { // 测试用自签证书，按指纹认
-		conf.InsecureSkipVerify = true
-		conf.VerifyConnection = func(cs utls.ConnectionState) error {
-			h := sha256.Sum256(cs.PeerCertificates[0].Raw)
-			if hex.EncodeToString(h[:]) != c.pin {
-				return errors.New("证书指纹不对")
-			}
-			return nil
-		}
-	}
-	u := utls.UClient(raw, conf, utls.HelloChrome_Auto)
-	if err := u.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	if p := u.ConnectionState().NegotiatedProtocol; p != "h2" {
-		raw.Close()
-		return nil, fmt.Errorf("服务端没用 HTTP/2: %q", p)
-	}
-	h, err := newH2(u)
+	h, err := newH2(t)
 	if err != nil {
-		raw.Close()
+		t.Close()
 	}
 	return h, err
 }
@@ -67,7 +43,7 @@ func requestHeaders(name, token string) []hpack.HeaderField {
 		{Name: ":scheme", Value: "https"}, {Name: ":path", Value: tunnelPath},
 		{Name: "authorization", Value: "Bearer " + token},
 		{Name: "content-type", Value: "application/octet-stream"},
-		{Name: "user-agent", Value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"},
+		{Name: "user-agent", Value: userAgent},
 		{Name: "accept", Value: "*/*"}, {Name: "origin", Value: origin},
 		{Name: "sec-fetch-site", Value: "same-origin"}, {Name: "sec-fetch-mode", Value: "cors"}, {Name: "sec-fetch-dest", Value: "empty"},
 		{Name: "referer", Value: origin + "/"},
@@ -89,8 +65,7 @@ func (c *client) serve(l *net.TCPConn) {
 	l.SetReadDeadline(time.Time{})
 	var ne net.Error
 	ended := rerr != nil && !(errors.As(rerr, &ne) && ne.Timeout())
-	first := min(n, wire.RequestSize())
-	hello, err := wire.Hello(target, early[:first])
+	hello, err := wire.Hello(target, nil)
 	if err != nil {
 		return
 	}
@@ -115,8 +90,8 @@ func (c *client) serve(l *net.TCPConn) {
 		defer close(upDone)
 		w := wire.NewRequestWriter(s)
 		var err error
-		if first < n {
-			_, err = w.Write(early[first:n])
+		if n > 0 {
+			_, err = w.Write(early[:n])
 		}
 		if err == nil && !ended {
 			_, err = pump(w, l, nil)
@@ -205,8 +180,8 @@ func runClient(args []string) {
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
 	f.Parse(args)
 
-	c := &client{server: *srv, name: *name, pin: *pin, headers: requestHeaders(*name, token(password())),
-		dialer: &net.Dialer{Control: tune(*cc, *lowat), Timeout: 10 * time.Second}}
+	c := &client{server: *srv, name: *name, pin: *pin, cc: *cc, lowat: *lowat,
+		headers: requestHeaders(*name, token(password()))}
 	c.pool = pool{dial: c.dial, max: max(1, *conns)}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {

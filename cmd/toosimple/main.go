@@ -19,6 +19,8 @@ const (
 	tunnelPath = "/api/v1/sync"
 	// 目标先关、应用还没关时，最多再等这么久。
 	halfCloseWait = time.Minute
+	headerWait    = 200 * time.Millisecond // 响应头最多等第一段数据多久
+	gatherWait    = 4 * time.Millisecond
 )
 
 func token(password string) string {
