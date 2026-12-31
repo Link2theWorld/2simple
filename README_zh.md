@@ -1,10 +1,10 @@
-# Too Simple：基于 TLS 和 HTTP/2 的加密传输协议
+# 2Simple：基于 TLS 和 HTTP/2 的加密传输协议
 
 [English](README.md) | **普通话**
 
-[介绍网页](https://link2theworld.github.io/too-simple/zh/) | [Go 包文档](https://pkg.go.dev/github.com/Link2theWorld/too-simple/wire)
+[介绍网页](https://link2theworld.github.io/2simple/zh/) | [Go 包文档](https://pkg.go.dev/github.com/Link2theWorld/2simple/wire)
 
-Too Simple 是一个实验中的开源**加密传输协议**，用 Go 写成，把 TCP 连接放进加密隧道里传输。每条连接就是一个普通的 HTTP/2 请求：请求正文是上行，响应正文是下行，外面由 TLS 加密。客户端在本机开一个 SOCKS5 入口，现有的软件不用改就能用。
+2Simple 是一个实验中的开源**加密传输协议**，用 Go 写成，把 TCP 连接放进加密隧道里传输。每条连接就是一个普通的 HTTP/2 请求：请求正文是上行，响应正文是下行，外面由 TLS 加密。客户端在本机开一个 SOCKS5 入口，现有的软件不用改就能用。
 
 > **现在只是验证版。** 格式随时会变，没有经过安全审计，不要用在正式环境。
 
@@ -20,8 +20,8 @@ Too Simple 是一个实验中的开源**加密传输协议**，用 Go 写成，�
 
 ```mermaid
 flowchart LR
-  A[软件] -->|SOCKS5| B[Too Simple 客户端]
-  B -->|TLS 里的 HTTP/2| C[Too Simple 服务端]
+  A[软件] -->|SOCKS5| B[2Simple 客户端]
+  B -->|TLS 里的 HTTP/2| C[2Simple 服务端]
   C -->|TCP| D[目标]
 ```
 
@@ -44,31 +44,31 @@ flowchart LR
 需要 Go 1.27；苹果客户端另外需要 Xcode。
 
 ```bash
-git clone https://github.com/Link2theWorld/too-simple.git
-cd too-simple
+git clone https://github.com/Link2theWorld/2simple.git
+cd 2simple
 go build -o bin/ ./cmd/...
 ```
 
-也可以只装 `toosimple` 这一个命令，后面的 `bin/toosimple` 都换成 `toosimple`：
+也可以只装 `2simple` 这一个命令，后面的 `bin/2simple` 都换成 `2simple`：
 
 ```bash
-go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest
+go install github.com/Link2theWorld/2simple/cmd/2simple@latest
 ```
 
 在服务端的机器上生成测试用的自签证书（14 天有效），记下打印出来的指纹，再启动。密码自己定，至少 16 个字符：
 
 ```bash
-bin/toosimple cert
+bin/2simple cert
 ```
 
 ```bash
-TS_PASSWORD='换成你的密码' bin/toosimple server -listen :8445
+TS_PASSWORD='换成你的密码' bin/2simple server -listen :8445
 ```
 
 在客户端的机器上启动，本地会开一个 SOCKS5 入口 `127.0.0.1:1090`：
 
 ```bash
-TS_PASSWORD='换成你的密码' bin/toosimple client -server 主机:8445 -pin 证书指纹
+TS_PASSWORD='换成你的密码' bin/2simple client -server 主机:8445 -pin 证书指纹
 ```
 
 用正规机构签发的证书时，服务端加 `-cert` 和 `-key`，客户端把 `-pin` 换成 `-name 你的域名`。
@@ -82,7 +82,7 @@ curl --proxy socks5h://127.0.0.1:1090 https://example.com
 苹果电脑上可以改用系统自带的 TLS（`Network.framework`），其余代码相同，用法也相同：
 
 ```bash
-go build -tags appletls -o bin/ts-apple ./cmd/toosimple
+go build -tags appletls -o bin/ts-apple ./cmd/2simple
 ```
 
 ## 协议格式
@@ -143,10 +143,10 @@ go build -tags appletls -o bin/ts-apple ./cmd/toosimple
 ## 常见问题
 
 **这是一种新的加密算法吗？**
-不是。它是传输协议，加密由 TLS 完成；Too Simple 规定的是连接在里面怎么装、怎么分帧、怎么安排发送。
+不是。它是传输协议，加密由 TLS 完成；2Simple 规定的是连接在里面怎么装、怎么分帧、怎么安排发送。
 
 **和普通的 TLS 隧道有什么不同？**
-普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接。Too Simple 用 HTTP/2 把它们合在一起，大多数新连接不用再做 TCP 和 TLS 握手。
+普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接。2Simple 用 HTTP/2 把它们合在一起，大多数新连接不用再做 TCP 和 TLS 握手。
 
 **哪些软件能用？**
 支持 SOCKS5、走 TCP 的软件都能用。
@@ -159,7 +159,7 @@ go build -tags appletls -o bin/ts-apple ./cmd/toosimple
 | 目录 | 内容 |
 |---|---|
 | `wire/` | 帧格式、握手字典、节奏表和单元测试 |
-| `cmd/toosimple/` | 服务端和客户端（Go） |
+| `cmd/2simple/` | 服务端和客户端（Go） |
 | `cmd/tsbench/`、`test/` | 测试工具和脚本 |
 
 ## 许可

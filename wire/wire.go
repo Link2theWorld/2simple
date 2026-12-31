@@ -1,4 +1,4 @@
-// Package wire implements the wire format of Too Simple, an experimental
+// Package wire implements the wire format of 2Simple, an experimental
 // encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
 //
 // Each tunnel is one HTTP/2 POST. The request body carries upstream data, the
@@ -11,7 +11,7 @@
 //
 // 以下是普通话说明。
 //
-// wire 是 Too Simple 验证版的隧道数据格式。
+// wire 是 2Simple 验证版的隧道数据格式。
 //
 // 一条隧道就是一个 HTTP/2 的 POST：请求正文是上行，响应正文是下行，两边都由帧组成。
 //

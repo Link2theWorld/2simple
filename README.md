@@ -1,10 +1,10 @@
-# Too Simple: an encrypted transport protocol over TLS and HTTP/2
+# 2Simple: an encrypted transport protocol over TLS and HTTP/2
 
 **English** | [普通话](README_zh.md)
 
-[Website](https://link2theworld.github.io/too-simple/) | [Go package reference](https://pkg.go.dev/github.com/Link2theWorld/too-simple/wire)
+[Website](https://link2theworld.github.io/2simple/) | [Go package reference](https://pkg.go.dev/github.com/Link2theWorld/2simple/wire)
 
-Too Simple is an experimental, open-source **encrypted transport protocol** written in Go. It carries TCP connections through an encrypted tunnel: each connection is one ordinary HTTP/2 request, with the request body going up, the response body coming down, and TLS encrypting everything in between. The client opens a local SOCKS5 port, so existing applications can use the tunnel without changes.
+2Simple is an experimental, open-source **encrypted transport protocol** written in Go. It carries TCP connections through an encrypted tunnel: each connection is one ordinary HTTP/2 request, with the request body going up, the response body coming down, and TLS encrypting everything in between. The client opens a local SOCKS5 port, so existing applications can use the tunnel without changes.
 
 > **Status: prototype.** The wire format can change at any time and the code has not had a security audit. Do not use it in production.
 
@@ -20,8 +20,8 @@ Too Simple is an experimental, open-source **encrypted transport protocol** writ
 
 ```mermaid
 flowchart LR
-  A[Application] -->|SOCKS5| B[Too Simple client]
-  B -->|HTTP/2 over TLS| C[Too Simple server]
+  A[Application] -->|SOCKS5| B[2Simple client]
+  B -->|HTTP/2 over TLS| C[2Simple server]
   C -->|TCP| D[Destination]
 ```
 
@@ -44,33 +44,33 @@ Encryption covers the path between the client and the server. Traffic from the s
 You need Go 1.27. The Apple client also needs Xcode.
 
 ```bash
-git clone https://github.com/Link2theWorld/too-simple.git
-cd too-simple
+git clone https://github.com/Link2theWorld/2simple.git
+cd 2simple
 go build -o bin/ ./cmd/...
 ```
 
-Or install only the `toosimple` command, and run it as `toosimple` instead of `bin/toosimple`:
+Or install only the `2simple` command, and run it as `2simple` instead of `bin/2simple`:
 
 ```bash
-go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest
+go install github.com/Link2theWorld/2simple/cmd/2simple@latest
 ```
 
 On the server, create a self-signed test certificate (valid for 14 days) and note the fingerprint it prints:
 
 ```bash
-bin/toosimple cert
+bin/2simple cert
 ```
 
 Start the server with a password of at least 16 characters:
 
 ```bash
-TS_PASSWORD='your-long-random-password' bin/toosimple server -listen :8445
+TS_PASSWORD='your-long-random-password' bin/2simple server -listen :8445
 ```
 
 On the client machine, start the client. It opens a SOCKS5 port at `127.0.0.1:1090`:
 
 ```bash
-TS_PASSWORD='your-long-random-password' bin/toosimple client -server HOST:8445 -pin FINGERPRINT
+TS_PASSWORD='your-long-random-password' bin/2simple client -server HOST:8445 -pin FINGERPRINT
 ```
 
 With a CA-signed certificate, pass `-cert` and `-key` to the server, and `-name your.domain` instead of `-pin` to the client.
@@ -84,7 +84,7 @@ curl --proxy socks5h://127.0.0.1:1090 https://example.com
 To use the system TLS stack on a Mac, build the client with a tag. Usage stays the same:
 
 ```bash
-go build -tags appletls -o bin/ts-apple ./cmd/toosimple
+go build -tags appletls -o bin/ts-apple ./cmd/2simple
 ```
 
 ## Protocol format
@@ -126,7 +126,7 @@ The client normally keeps two connections ready; `-conns` sets the limit. After 
 
 ## Performance on lossy networks
 
-- **BBR restart** (sender on Linux with `bbr` listed in `net.ipv4.tcp_available_congestion_control`): BBR speeds up quickly only once, at the start of a connection, and packet loss at that moment makes it underestimate the link. When throughput is still creeping up, Too Simple restarts that phase. It backs off when round-trip time clearly rises.
+- **BBR restart** (sender on Linux with `bbr` listed in `net.ipv4.tcp_available_congestion_control`): BBR speeds up quickly only once, at the start of a connection, and packet loss at that moment makes it underestimate the link. When throughput is still creeping up, 2Simple restarts that phase. It backs off when round-trip time clearly rises.
 - **Larger receive buffer** (receiver on Linux): grown once enough data has arrived, so a gap does not stall the sender.
 - **Large HTTP/2 windows**: a late window update does not stop the other side.
 - **Several connections**: after detecting loss, the client spreads requests over up to three connections and stops waiting for a response between beats.
@@ -144,11 +144,11 @@ Upload speed depends on the client's operating system. Apple systems and Windows
 
 ## FAQ
 
-**Is Too Simple a new encryption algorithm?**
-No. It is a transport protocol. Encryption comes from TLS; Too Simple defines how connections are carried, framed and scheduled inside it.
+**Is 2Simple a new encryption algorithm?**
+No. It is a transport protocol. Encryption comes from TLS; 2Simple defines how connections are carried, framed and scheduled inside it.
 
 **How is it different from a plain TLS tunnel?**
-A plain TLS tunnel usually opens one TLS connection per TCP connection. Too Simple multiplexes them over HTTP/2, so most new connections skip the TCP and TLS handshakes.
+A plain TLS tunnel usually opens one TLS connection per TCP connection. 2Simple multiplexes them over HTTP/2, so most new connections skip the TCP and TLS handshakes.
 
 **Which applications can use it?**
 Any application that supports a SOCKS5 proxy and uses TCP.
@@ -161,7 +161,7 @@ Not yet. It is a prototype without a security audit.
 | Path | Content |
 |---|---|
 | `wire/` | Frame format, handshake dictionary, send schedule and unit tests |
-| `cmd/toosimple/` | Server and client |
+| `cmd/2simple/` | Server and client |
 | `cmd/tsbench/`, `test/` | Benchmark tool and test scripts |
 
 ## License

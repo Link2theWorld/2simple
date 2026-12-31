@@ -7,10 +7,10 @@ S=$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 if [ "$kind" = go ]; then o=0; else o=10; fi
 srv=$((8445+o)); sink=$((5201+o)); sock=$((1090+o))
 W=$(mktemp -d); cd "$W"; umask 077
-export TS_PASSWORD=$(openssl rand -hex 16); PIN=$("$B/toosimple-$S" cert)
+export TS_PASSWORD=$(openssl rand -hex 16); PIN=$("$B/2simple-$S" cert)
 "$B/tsbench-$S" serve 127.0.0.1:$sink & p1=$!
-"$B/toosimple-$S" server -listen 127.0.0.1:$srv -allow 127.0.0.1:$sink 2>srv.log & p2=$!
-if [ "$kind" = go ]; then C="$B/toosimple-$S"; else C="$B/ts-apple"; fi
+"$B/2simple-$S" server -listen 127.0.0.1:$srv -allow 127.0.0.1:$sink 2>srv.log & p2=$!
+if [ "$kind" = go ]; then C="$B/2simple-$S"; else C="$B/ts-apple"; fi
 "$C" client -server 127.0.0.1:$srv -pin "$PIN" -listen 127.0.0.1:$sock 2>cli.log & p3=$!
 trap 'kill $p1 $p2 $p3 2>/dev/null; wait 2>/dev/null; rm -rf "$W"' EXIT
 sleep 1

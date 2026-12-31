@@ -28,7 +28,7 @@ import (
 
 	"golang.org/x/net/http2"
 
-	"github.com/Link2theWorld/too-simple/wire"
+	"github.com/Link2theWorld/2simple/wire"
 )
 
 const page = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Notes</title>

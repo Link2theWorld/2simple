@@ -1,4 +1,4 @@
-module github.com/Link2theWorld/too-simple
+module github.com/Link2theWorld/2simple
 
 go 1.27
 

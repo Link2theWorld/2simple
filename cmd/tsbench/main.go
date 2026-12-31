@@ -1,4 +1,4 @@
-// Command tsbench is the benchmark tool for Too Simple.
+// Command tsbench is the benchmark tool for 2Simple.
 //
 // tsbench 是测试工具：serve 地址 [拥塞控制] 是目标端，其余命令经 SOCKS5（或直连）去测。
 package main

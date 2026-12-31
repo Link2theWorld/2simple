@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 量苹果系统版客户端的内存：短连接很多、下载、对方不读。
 cd "$(mktemp -d)" || exit; B=$OLDPWD/bin; umask 077
-export TS_PASSWORD=$(openssl rand -hex 16); PIN=$($B/toosimple-darwin-arm64 cert)
+export TS_PASSWORD=$(openssl rand -hex 16); PIN=$($B/2simple-darwin-arm64 cert)
 $B/tsbench-darwin-arm64 serve 127.0.0.1:5221 & p1=$!
-$B/toosimple-darwin-arm64 server -listen 127.0.0.1:8465 -allow 127.0.0.1:5221 2>/dev/null & p2=$!
+$B/2simple-darwin-arm64 server -listen 127.0.0.1:8465 -allow 127.0.0.1:5221 2>/dev/null & p2=$!
 $B/ts-apple client -server 127.0.0.1:8465 -pin "$PIN" -listen 127.0.0.1:1110 2>err & p3=$!
 trap 'kill $p1 $p2 $p3; wait 2>/dev/null; rm -rf "$PWD"' EXIT; sleep 0.7
 fp() { /usr/bin/footprint -p $1 2>/dev/null | sed -nE 's/.*Footprint: ([0-9.]+ [KMG]B).*/\1/p' | head -1; }

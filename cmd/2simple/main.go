@@ -1,14 +1,14 @@
-// Command toosimple is the server and client of Too Simple, an experimental
+// Command 2simple is the server and client of 2Simple, an experimental
 // encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
 //
-//	toosimple cert                                create a self-signed test certificate
-//	toosimple server -listen :8445                start the server
-//	toosimple client -server HOST:8445 -pin HASH  open a local SOCKS5 port
+//	2simple cert                                create a self-signed test certificate
+//	2simple server -listen :8445                start the server
+//	2simple client -server HOST:8445 -pin HASH  open a local SOCKS5 port
 //
 // The shared password is read from the TS_PASSWORD environment variable.
 // This is a prototype without a security audit. Do not use it in production.
 //
-// toosimple 是 Too Simple 协议的验证版，只用来测试，不要当正式线路用。
+// 2simple 是 2Simple 协议的验证版，只用来测试，不要当正式线路用。
 package main
 
 import (
@@ -35,7 +35,7 @@ const (
 
 func token(password string) string {
 	m := hmac.New(sha256.New, []byte(password))
-	m.Write([]byte("too-simple/0"))
+	m.Write([]byte("2simple/0"))
 	return hex.EncodeToString(m.Sum(nil))
 }
 
@@ -77,7 +77,7 @@ func pump(dst io.Writer, src io.Reader, flush func() error) (int64, error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "用法: toosimple server|client|cert [参数]")
+		fmt.Fprintln(os.Stderr, "用法: 2simple server|client|cert [参数]")
 		os.Exit(2)
 	}
 	if a := os.Getenv("TS_PPROF"); a != "" {
