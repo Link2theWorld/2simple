@@ -46,7 +46,7 @@
   <h2>Install</h2>
   <p>You need Go 1.27. The same command runs the server and the client.</p>
   <div class="cmd"><code id="command" tabindex="0">go install github.com/Link2theWorld/2simple/cmd/2simple@latest</code><button id="copy" type="button" data-copy="Copy" data-done="Copied" hidden>Copy</button></div>
-  <p>The <a href="https://github.com/Link2theWorld/2simple#quick-start">quick start</a> shows how to create a test certificate, start both sides and check the connection.</p>
+  <p>The <a href="https://github.com/Link2theWorld/2simple#quick-start">quick start</a> shows how to set up the certificate, start both sides and check the connection.</p>
   <p><strong>2Simple is a prototype.</strong> The format can still change and nobody has audited its security. Do not use it in production.</p>
   </section>
 
@@ -69,7 +69,7 @@
   <p>Everything between the client and the server. From the server to the destination, traffic is only encrypted if the application does it, for example with HTTPS.</p>
   <dl>
     <dt>Encryption</dt><dd>TLS 1.2 or later, normally TLS 1.3. 2Simple does not invent its own cipher.</dd>
-    <dt>Checking the server</dt><dd>A certificate signed by a CA, or a pinned SHA-256 fingerprint.</dd>
+    <dt>Checking the server</dt><dd>A certificate issued to your domain by a publicly trusted CA. Self-signed certificates are rejected.</dd>
     <dt>Checking the client</dt><dd>A token derived from a shared password with HMAC-SHA256, sent inside TLS.</dd>
   </dl>
   </section>
@@ -78,6 +78,7 @@
   <h2>When the network drops packets</h2>
   <p>BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, 2Simple notices this and restarts the fast phase.</p>
   <p>It also keeps its receive windows large and spreads requests over up to three connections, so one gap does not hold up everything else.</p>
+  <p>On Apple devices, a large transfer is also shared by several TCP and UDP connections. Fast connections carry more, and late pieces are sent again on another one.</p>
   </section>
 
   <section class="qa">
@@ -87,7 +88,7 @@
   <h3>How is it different from a plain TLS tunnel?</h3>
   <p>A plain TLS tunnel usually opens one TLS connection for every TCP connection. 2Simple puts many of them into a few HTTP/2 connections.</p>
   <h3>Which applications can use it?</h3>
-  <p>Any application that supports SOCKS5 and uses TCP. UDP is not supported.</p>
+  <p>Any application that supports SOCKS5 and uses TCP. UDP applications are not supported.</p>
   <h3>Which systems does it run on?</h3>
   <p>Linux and macOS. It also compiles for Windows, but has not been tested there.</p>
   </section>
