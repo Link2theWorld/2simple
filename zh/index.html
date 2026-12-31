@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Too Simple：基于 TLS 和 HTTP/2 的加密传输协议</title>
+<meta name="description" content="Too Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。">
+<link rel="canonical" href="https://link2theworld.github.io/too-simple/zh/">
+<link rel="alternate" hreflang="en" href="https://link2theworld.github.io/too-simple/">
+<link rel="alternate" hreflang="zh-Hans" href="https://link2theworld.github.io/too-simple/zh/">
+<link rel="alternate" hreflang="x-default" href="https://link2theworld.github.io/too-simple/">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../style.css">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Too Simple">
+<meta property="og:title" content="Too Simple：基于 TLS 和 HTTP/2 的加密传输协议">
+<meta property="og:description" content="Too Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。">
+<meta property="og:url" content="https://link2theworld.github.io/too-simple/zh/">
+<meta property="og:image" content="https://link2theworld.github.io/too-simple/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "Too Simple", "description": "Too Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。", "url": "https://link2theworld.github.io/too-simple/zh/", "codeRepository": "https://github.com/Link2theWorld/too-simple", "programmingLanguage": "Go", "license": "https://www.gnu.org/licenses/gpl-3.0.html", "inLanguage": "zh-Hans", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}</script>
+</head>
+<body>
+<header class="wrap top">
+  <a class="name" href="./">Too Simple</a>
+  <nav><a href="https://github.com/Link2theWorld/too-simple">GitHub</a><a href="../" hreflang="en" lang="en">English</a></nav>
+</header>
+<main class="wrap">
+  <h1>Too Simple <span class="keep">是一个</span><span class="keep">加密传输协议</span></h1>
+  <p class="lede"><span class="sentence">它把 TCP 连接放进 TLS 和 HTTP/2 里传输。</span><span class="sentence">下面就是完整的<span class="keep">一帧</span>，打几个字，看它怎么变。</span></p>
+  <div class="frame">
+    <label for="text">你的数据</label>
+    <input id="text" value="hello" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="bar" id="bar" role="img" aria-label="这一帧的字节： 00 05 00 03 68 65 6c 6c 6f 00 00 00" data-label="这一帧的字节：" data-one="1 字节" data-many="{n} 字节">
+      <div class="part len"><div class="cells"><b>00</b><b>05</b></div><p>数据长度<span>2 字节</span></p></div>
+      <div class="part padlen"><div class="cells"><b>00</b><b>03</b></div><p>填充长度<span>2 字节</span></p></div>
+      <div class="part data"><div class="cells"><b>68</b><b>65</b><b>6c</b><b>6c</b><b>6f</b></div><p>数据<span>5 字节</span></p></div>
+      <div class="part pad"><div class="cells"><b>00</b><b>00</b><b>00</b></div><p>填充<span>3 字节</span></p></div>
+    </div>
+    <p class="note" id="note" data-full="每一段数据都装在这样的一帧里传，外面再由 TLS 整个加密。每个方向的前 8 帧带随机长度的填充，之后不再填充。" data-empty="没有数据的帧表示这个方向正常结束。没见到它连接就断了，算意外中断。">每一段数据都装在这样的一帧里传，外面再由 TLS 整个加密。每个方向的前 8 帧带随机长度的填充，之后不再填充。</p>
+  </div>
+
+  <section>
+  <h2>安装</h2>
+  <p>需要 Go 1.27。服务端和客户端是同一个命令。</p>
+  <div class="cmd"><code id="command" tabindex="0">go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest</code><button id="copy" type="button" data-copy="复制" data-done="已复制" hidden>复制</button></div>
+  <p>怎么生成测试证书、启动两端、检查通不通，看<a href="https://github.com/Link2theWorld/too-simple/blob/main/README_zh.md#试一下">上手步骤</a>。</p>
+  <p><strong>现在只是验证版。</strong>格式还会变，也没有经过安全审计，不要用在正式环境。</p>
+  </section>
+
+  <section>
+  <h2>怎么工作</h2>
+  <p>软件连到本机的 SOCKS5 入口，客户端把每条连接变成一个 HTTP/2 请求：请求正文是上行，响应正文是下行。很多连接共用少数几条 TLS 连接，所以大多数不用再握手。</p>
+  <ol class="path">
+    <li class="stop">软件</li>
+    <li class="hop"><span>SOCKS5</span></li>
+    <li class="stop">客户端</li>
+    <li class="hop tls"><span>TLS 里的 HTTP/2</span></li>
+    <li class="stop">服务端</li>
+    <li class="hop"><span>TCP</span></li>
+    <li class="stop">目标</li>
+  </ol>
+  </section>
+
+  <section>
+  <h2>加密了哪一段</h2>
+  <p>客户端到服务端之间全部加密。服务端到目标那一段，要靠软件自己加密，比如 HTTPS。</p>
+  <dl>
+    <dt>加密</dt><dd>TLS 1.2 以上，一般是 TLS 1.3，不自创加密算法。</dd>
+    <dt>确认服务端</dt><dd>正规机构签发的证书，或者固定的 SHA-256 指纹。</dd>
+    <dt>确认客户端</dt><dd>用 HMAC-SHA256 从共同的密码算出令牌，在 TLS 里发送。</dd>
+  </dl>
+  </section>
+
+  <section>
+  <h2>线路丢包时</h2>
+  <p>BBR 只在连接开头快速提速一次，那时碰上丢包，速度就会定得太低。在 Linux 上，Too Simple 发现这种情况会让它重新提速。</p>
+  <p>接收窗口也留得很大，请求最多分到三条连接上，一处缺口不会拖住全部。</p>
+  </section>
+
+  <section class="qa">
+  <h2>常见问题</h2>
+  <h3>这是新的加密算法吗？</h3>
+  <p>不是。加密由 TLS 完成，Too Simple 规定的是连接在里面怎么装、怎么分帧。</p>
+  <h3>和普通的 TLS 隧道有什么不同？</h3>
+  <p>普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接，Too Simple 把很多条放进少数几条 HTTP/2 连接里。</p>
+  <h3>哪些软件能用？</h3>
+  <p>支持 SOCKS5、走 TCP 的软件都能用。不支持 UDP。</p>
+  <h3>能在哪些系统上运行？</h3>
+  <p>Linux 和 macOS。Windows 能编译，还没测过。</p>
+  </section>
+</main>
+<footer class="wrap"><p><a href="https://github.com/Link2theWorld/too-simple">源代码</a><a href="https://pkg.go.dev/github.com/Link2theWorld/too-simple">Go 包文档</a><a href="https://github.com/Link2theWorld/too-simple/blob/main/LICENSE">GPL-3.0 许可</a></p></footer>
+<script src="../frame.js"></script>
+</body>
+</html>
