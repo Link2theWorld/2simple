@@ -39,7 +39,7 @@ EN = dict(
         ("How is it different from a plain TLS tunnel?", "A plain TLS tunnel usually opens one TLS connection for every TCP connection. Too Simple puts many of them into a few HTTP/2 connections."),
         ("Which applications can use it?", "Any application that supports SOCKS5 and uses TCP. UDP is not supported."),
         ("Which systems does it run on?", "Linux and macOS. It also compiles for Windows, but has not been tested there.")],
-    links=[("Source code", REPO), ("Go package reference", PKG), ("GPL-3.0 license", REPO + "/blob/main/LICENSE")],
+    links=[("Source code", REPO), ("Go package reference", PKG), ("Apache-2.0 license", REPO + "/blob/main/LICENSE")],
 )
 ZH = dict(
     lang="zh-Hans", path="zh/", root="../", readme=REPO + "/blob/main/README_zh.md#试一下",
@@ -73,14 +73,14 @@ ZH = dict(
         ("和普通的 TLS 隧道有什么不同？", "普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接，Too Simple 把很多条放进少数几条 HTTP/2 连接里。"),
         ("哪些软件能用？", "支持 SOCKS5、走 TCP 的软件都能用。不支持 UDP。"),
         ("能在哪些系统上运行？", "Linux 和 macOS。Windows 能编译，还没测过。")],
-    links=[("源代码", REPO), ("Go 包文档", PKG), ("GPL-3.0 许可", REPO + "/blob/main/LICENSE")],
+    links=[("源代码", REPO), ("Go 包文档", PKG), ("Apache-2.0 许可", REPO + "/blob/main/LICENSE")],
 )
 
 def page(t):
     e = html.escape
     r, url = t["root"], BASE + t["path"]
     ld = [{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "Too Simple", "description": t["desc"],
-           "url": url, "codeRepository": REPO, "programmingLanguage": "Go", "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+           "url": url, "codeRepository": REPO, "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0",
            "inLanguage": t["lang"], "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}]
     cells = lambda *b: "".join(f"<b>{x}</b>" for x in b)
     n = lambda k: t["one"] if k == 1 else t["many"].replace("{n}", str(k))
