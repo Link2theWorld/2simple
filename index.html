@@ -3,32 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Too Simple: encrypted transport protocol over TLS and HTTP/2</title>
-<meta name="description" content="Too Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.">
-<link rel="canonical" href="https://link2theworld.github.io/too-simple/">
-<link rel="alternate" hreflang="en" href="https://link2theworld.github.io/too-simple/">
-<link rel="alternate" hreflang="zh-Hans" href="https://link2theworld.github.io/too-simple/zh/">
-<link rel="alternate" hreflang="x-default" href="https://link2theworld.github.io/too-simple/">
+<title>2Simple: encrypted transport protocol over TLS and HTTP/2</title>
+<meta name="description" content="2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.">
+<link rel="canonical" href="https://link2theworld.github.io/2simple/">
+<link rel="alternate" hreflang="en" href="https://link2theworld.github.io/2simple/">
+<link rel="alternate" hreflang="zh-Hans" href="https://link2theworld.github.io/2simple/zh/">
+<link rel="alternate" hreflang="x-default" href="https://link2theworld.github.io/2simple/">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Too Simple">
-<meta property="og:title" content="Too Simple: encrypted transport protocol over TLS and HTTP/2">
-<meta property="og:description" content="Too Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.">
-<meta property="og:url" content="https://link2theworld.github.io/too-simple/">
-<meta property="og:image" content="https://link2theworld.github.io/too-simple/share.png">
+<meta property="og:site_name" content="2Simple">
+<meta property="og:title" content="2Simple: encrypted transport protocol over TLS and HTTP/2">
+<meta property="og:description" content="2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.">
+<meta property="og:url" content="https://link2theworld.github.io/2simple/">
+<meta property="og:image" content="https://link2theworld.github.io/2simple/share.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "Too Simple", "description": "Too Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.", "url": "https://link2theworld.github.io/too-simple/", "codeRepository": "https://github.com/Link2theWorld/too-simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "en", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": "2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.", "url": "https://link2theworld.github.io/2simple/", "codeRepository": "https://github.com/Link2theWorld/2simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "en", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}</script>
 </head>
 <body>
 <header class="wrap top">
-  <a class="name" href="./">Too Simple</a>
-  <nav><a href="https://github.com/Link2theWorld/too-simple">GitHub</a><a href="zh/" hreflang="zh-Hans" lang="zh-Hans">普通话</a></nav>
+  <a class="name" href="./">2Simple</a>
+  <nav><a href="https://github.com/Link2theWorld/2simple">GitHub</a><a href="zh/" hreflang="zh-Hans" lang="zh-Hans">普通话</a></nav>
 </header>
 <main class="wrap">
-  <h1>Too Simple is an encrypted transport protocol</h1>
+  <h1>2Simple is an encrypted transport protocol</h1>
   <p class="lede">It carries TCP connections over TLS and HTTP/2. Below is one complete frame. Type something and watch it change.</p>
   <div class="frame">
     <label for="text">Your data</label>
@@ -45,9 +45,9 @@
   <section>
   <h2>Install</h2>
   <p>You need Go 1.27. The same command runs the server and the client.</p>
-  <div class="cmd"><code id="command" tabindex="0">go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest</code><button id="copy" type="button" data-copy="Copy" data-done="Copied" hidden>Copy</button></div>
-  <p>The <a href="https://github.com/Link2theWorld/too-simple#quick-start">quick start</a> shows how to create a test certificate, start both sides and check the connection.</p>
-  <p><strong>Too Simple is a prototype.</strong> The format can still change and nobody has audited its security. Do not use it in production.</p>
+  <div class="cmd"><code id="command" tabindex="0">go install github.com/Link2theWorld/2simple/cmd/2simple@latest</code><button id="copy" type="button" data-copy="Copy" data-done="Copied" hidden>Copy</button></div>
+  <p>The <a href="https://github.com/Link2theWorld/2simple#quick-start">quick start</a> shows how to create a test certificate, start both sides and check the connection.</p>
+  <p><strong>2Simple is a prototype.</strong> The format can still change and nobody has audited its security. Do not use it in production.</p>
   </section>
 
   <section>
@@ -68,7 +68,7 @@
   <h2>What is encrypted</h2>
   <p>Everything between the client and the server. From the server to the destination, traffic is only encrypted if the application does it, for example with HTTPS.</p>
   <dl>
-    <dt>Encryption</dt><dd>TLS 1.2 or later, normally TLS 1.3. Too Simple does not invent its own cipher.</dd>
+    <dt>Encryption</dt><dd>TLS 1.2 or later, normally TLS 1.3. 2Simple does not invent its own cipher.</dd>
     <dt>Checking the server</dt><dd>A certificate signed by a CA, or a pinned SHA-256 fingerprint.</dd>
     <dt>Checking the client</dt><dd>A token derived from a shared password with HMAC-SHA256, sent inside TLS.</dd>
   </dl>
@@ -76,23 +76,23 @@
 
   <section>
   <h2>When the network drops packets</h2>
-  <p>BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, Too Simple notices this and restarts the fast phase.</p>
+  <p>BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, 2Simple notices this and restarts the fast phase.</p>
   <p>It also keeps its receive windows large and spreads requests over up to three connections, so one gap does not hold up everything else.</p>
   </section>
 
   <section class="qa">
   <h2>Questions</h2>
   <h3>Is it a new encryption algorithm?</h3>
-  <p>No. Encryption comes from TLS. Too Simple defines how connections are carried and framed inside it.</p>
+  <p>No. Encryption comes from TLS. 2Simple defines how connections are carried and framed inside it.</p>
   <h3>How is it different from a plain TLS tunnel?</h3>
-  <p>A plain TLS tunnel usually opens one TLS connection for every TCP connection. Too Simple puts many of them into a few HTTP/2 connections.</p>
+  <p>A plain TLS tunnel usually opens one TLS connection for every TCP connection. 2Simple puts many of them into a few HTTP/2 connections.</p>
   <h3>Which applications can use it?</h3>
   <p>Any application that supports SOCKS5 and uses TCP. UDP is not supported.</p>
   <h3>Which systems does it run on?</h3>
   <p>Linux and macOS. It also compiles for Windows, but has not been tested there.</p>
   </section>
 </main>
-<footer class="wrap"><p><a href="https://github.com/Link2theWorld/too-simple">Source code</a><a href="https://pkg.go.dev/github.com/Link2theWorld/too-simple">Go package reference</a><a href="https://github.com/Link2theWorld/too-simple/blob/main/LICENSE">Apache-2.0 license</a></p></footer>
+<footer class="wrap"><p><a href="https://github.com/Link2theWorld/2simple">Source code</a><a href="https://pkg.go.dev/github.com/Link2theWorld/2simple">Go package reference</a><a href="https://github.com/Link2theWorld/2simple/blob/main/LICENSE">Apache-2.0 license</a></p></footer>
 <script src="frame.js"></script>
 </body>
 </html>

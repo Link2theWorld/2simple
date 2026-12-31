@@ -1,4 +1,4 @@
-// Draws one Too Simple frame from the text in the input box.
+// Draws one 2Simple frame from the text in the input box.
 (function () {
   var input = document.getElementById("text");
   var bar = document.getElementById("bar");

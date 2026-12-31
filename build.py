@@ -2,17 +2,17 @@
 """Writes index.html, zh/index.html and sitemap.xml from the texts below."""
 import html, json, pathlib, sys
 
-BASE = "https://link2theworld.github.io/too-simple/"
-REPO = "https://github.com/Link2theWorld/too-simple"
-PKG = "https://pkg.go.dev/github.com/Link2theWorld/too-simple"
-CMD = "go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest"
+BASE = "https://link2theworld.github.io/2simple/"
+REPO = "https://github.com/Link2theWorld/2simple"
+PKG = "https://pkg.go.dev/github.com/Link2theWorld/2simple"
+CMD = "go install github.com/Link2theWorld/2simple/cmd/2simple@latest"
 
 EN = dict(
     lang="en", path="", root="", readme=REPO + "#quick-start",
-    title="Too Simple: encrypted transport protocol over TLS and HTTP/2",
-    desc="Too Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.",
+    title="2Simple: encrypted transport protocol over TLS and HTTP/2",
+    desc="2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.",
     other=("zh/", "zh-Hans", "普通话"),
-    h1="Too Simple is an encrypted transport protocol",
+    h1="2Simple is an encrypted transport protocol",
     lede="It carries TCP connections over TLS and HTTP/2. Below is one complete frame. Type something and watch it change.",
     input="Your data", label="Frame bytes:", one="1 byte", many="{n} bytes",
     parts=["Data length", "Padding length", "Data", "Padding"],
@@ -22,31 +22,31 @@ EN = dict(
     install_p="You need Go 1.27. The same command runs the server and the client.",
     copy="Copy", done="Copied",
     install_q='The <a href="{readme}">quick start</a> shows how to create a test certificate, start both sides and check the connection.',
-    status="<strong>Too Simple is a prototype.</strong> The format can still change and nobody has audited its security. Do not use it in production.",
+    status="<strong>2Simple is a prototype.</strong> The format can still change and nobody has audited its security. Do not use it in production.",
     how="How it works",
     how_p="An application connects to a SOCKS5 port on your own machine. The client turns each connection into one HTTP/2 request: the request body goes up, the response body comes down. Many connections share a few TLS sessions, so most of them skip the handshakes.",
     path_=["Application", "SOCKS5", "Client", "HTTP/2 inside TLS", "Server", "TCP", "Destination"],
     enc="What is encrypted",
     enc_p="Everything between the client and the server. From the server to the destination, traffic is only encrypted if the application does it, for example with HTTPS.",
-    rows=[("Encryption", "TLS 1.2 or later, normally TLS 1.3. Too Simple does not invent its own cipher."),
+    rows=[("Encryption", "TLS 1.2 or later, normally TLS 1.3. 2Simple does not invent its own cipher."),
           ("Checking the server", "A certificate signed by a CA, or a pinned SHA-256 fingerprint."),
           ("Checking the client", "A token derived from a shared password with HMAC-SHA256, sent inside TLS.")],
     loss="When the network drops packets",
-    loss_p=["BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, Too Simple notices this and restarts the fast phase.",
+    loss_p=["BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, 2Simple notices this and restarts the fast phase.",
             "It also keeps its receive windows large and spreads requests over up to three connections, so one gap does not hold up everything else."],
     faq="Questions",
-    qa=[("Is it a new encryption algorithm?", "No. Encryption comes from TLS. Too Simple defines how connections are carried and framed inside it."),
-        ("How is it different from a plain TLS tunnel?", "A plain TLS tunnel usually opens one TLS connection for every TCP connection. Too Simple puts many of them into a few HTTP/2 connections."),
+    qa=[("Is it a new encryption algorithm?", "No. Encryption comes from TLS. 2Simple defines how connections are carried and framed inside it."),
+        ("How is it different from a plain TLS tunnel?", "A plain TLS tunnel usually opens one TLS connection for every TCP connection. 2Simple puts many of them into a few HTTP/2 connections."),
         ("Which applications can use it?", "Any application that supports SOCKS5 and uses TCP. UDP is not supported."),
         ("Which systems does it run on?", "Linux and macOS. It also compiles for Windows, but has not been tested there.")],
     links=[("Source code", REPO), ("Go package reference", PKG), ("Apache-2.0 license", REPO + "/blob/main/LICENSE")],
 )
 ZH = dict(
     lang="zh-Hans", path="zh/", root="../", readme=REPO + "/blob/main/README_zh.md#试一下",
-    title="Too Simple：基于 TLS 和 HTTP/2 的加密传输协议",
-    desc="Too Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。",
+    title="2Simple：基于 TLS 和 HTTP/2 的加密传输协议",
+    desc="2Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。",
     other=("../", "en", "English"),
-    h1='Too Simple <span class="keep">是一个</span><span class="keep">加密传输协议</span>',
+    h1='2Simple <span class="keep">是一个</span><span class="keep">加密传输协议</span>',
     lede='<span class="sentence">它把 TCP 连接放进 TLS 和 HTTP/2 里传输。</span><span class="sentence">下面就是完整的<span class="keep">一帧</span>，打几个字，看它怎么变。</span>',
     input="你的数据", label="这一帧的字节：", one="1 字节", many="{n} 字节",
     parts=["数据长度", "填充长度", "数据", "填充"],
@@ -66,11 +66,11 @@ ZH = dict(
           ("确认服务端", "正规机构签发的证书，或者固定的 SHA-256 指纹。"),
           ("确认客户端", "用 HMAC-SHA256 从共同的密码算出令牌，在 TLS 里发送。")],
     loss="线路丢包时",
-    loss_p=["BBR 只在连接开头快速提速一次，那时碰上丢包，速度就会定得太低。在 Linux 上，Too Simple 发现这种情况会让它重新提速。",
+    loss_p=["BBR 只在连接开头快速提速一次，那时碰上丢包，速度就会定得太低。在 Linux 上，2Simple 发现这种情况会让它重新提速。",
             "接收窗口也留得很大，请求最多分到三条连接上，一处缺口不会拖住全部。"],
     faq="常见问题",
-    qa=[("这是新的加密算法吗？", "不是。加密由 TLS 完成，Too Simple 规定的是连接在里面怎么装、怎么分帧。"),
-        ("和普通的 TLS 隧道有什么不同？", "普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接，Too Simple 把很多条放进少数几条 HTTP/2 连接里。"),
+    qa=[("这是新的加密算法吗？", "不是。加密由 TLS 完成，2Simple 规定的是连接在里面怎么装、怎么分帧。"),
+        ("和普通的 TLS 隧道有什么不同？", "普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接，2Simple 把很多条放进少数几条 HTTP/2 连接里。"),
         ("哪些软件能用？", "支持 SOCKS5、走 TCP 的软件都能用。不支持 UDP。"),
         ("能在哪些系统上运行？", "Linux 和 macOS。Windows 能编译，还没测过。")],
     links=[("源代码", REPO), ("Go 包文档", PKG), ("Apache-2.0 许可", REPO + "/blob/main/LICENSE")],
@@ -79,7 +79,7 @@ ZH = dict(
 def page(t):
     e = html.escape
     r, url = t["root"], BASE + t["path"]
-    ld = [{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "Too Simple", "description": t["desc"],
+    ld = [{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": t["desc"],
            "url": url, "codeRepository": REPO, "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0",
            "inLanguage": t["lang"], "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}]
     cells = lambda *b: "".join(f"<b>{x}</b>" for x in b)
@@ -103,7 +103,7 @@ def page(t):
 <link rel="icon" href="{r}favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="{r}style.css">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Too Simple">
+<meta property="og:site_name" content="2Simple">
 <meta property="og:title" content="{e(t["title"])}">
 <meta property="og:description" content="{e(t["desc"])}">
 <meta property="og:url" content="{url}">
@@ -115,7 +115,7 @@ def page(t):
 </head>
 <body>
 <header class="wrap top">
-  <a class="name" href="./">Too Simple</a>
+  <a class="name" href="./">2Simple</a>
   <nav><a href="{REPO}">GitHub</a><a href="{t["other"][0]}" hreflang="{t["other"][1]}" lang="{t["other"][1]}">{t["other"][2]}</a></nav>
 </header>
 <main class="wrap">
