@@ -14,7 +14,7 @@ import (
 
 	"golang.org/x/net/http2/hpack"
 
-	"toosimple/wire"
+	"github.com/Link2theWorld/too-simple/wire"
 )
 
 type client struct {

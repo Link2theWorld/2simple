@@ -2,6 +2,8 @@
 
 **English** | [普通话](README_zh.md)
 
+[Website](https://link2theworld.github.io/too-simple/) | [Go package reference](https://pkg.go.dev/github.com/Link2theWorld/too-simple/wire)
+
 Too Simple is an experimental, open-source **encrypted transport protocol** written in Go. It carries TCP connections through an encrypted tunnel: each connection is one ordinary HTTP/2 request, with the request body going up, the response body coming down, and TLS encrypting everything in between. The client opens a local SOCKS5 port, so existing applications can use the tunnel without changes.
 
 > **Status: prototype.** The wire format can change at any time and the code has not had a security audit. Do not use it in production.
@@ -45,6 +47,12 @@ You need Go 1.27. The Apple client also needs Xcode.
 git clone https://github.com/Link2theWorld/too-simple.git
 cd too-simple
 go build -o bin/ ./cmd/...
+```
+
+Or install only the `toosimple` command, and run it as `toosimple` instead of `bin/toosimple`:
+
+```bash
+go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest
 ```
 
 On the server, create a self-signed test certificate (valid for 14 days) and note the fingerprint it prints:

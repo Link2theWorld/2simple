@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"toosimple/wire"
+	"github.com/Link2theWorld/too-simple/wire"
 )
 
 // servConn 夹在标准库的 HTTP/2 和 TLS 之间，做三件事：

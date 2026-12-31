@@ -2,6 +2,8 @@
 
 [English](README.md) | **普通话**
 
+[介绍网页](https://link2theworld.github.io/too-simple/zh/) | [Go 包文档](https://pkg.go.dev/github.com/Link2theWorld/too-simple/wire)
+
 Too Simple 是一个实验中的开源**加密传输协议**，用 Go 写成，把 TCP 连接放进加密隧道里传输。每条连接就是一个普通的 HTTP/2 请求：请求正文是上行，响应正文是下行，外面由 TLS 加密。客户端在本机开一个 SOCKS5 入口，现有的软件不用改就能用。
 
 > **现在只是验证版。** 格式随时会变，没有经过安全审计，不要用在正式环境。
@@ -45,6 +47,12 @@ flowchart LR
 git clone https://github.com/Link2theWorld/too-simple.git
 cd too-simple
 go build -o bin/ ./cmd/...
+```
+
+也可以只装 `toosimple` 这一个命令，后面的 `bin/toosimple` 都换成 `toosimple`：
+
+```bash
+go install github.com/Link2theWorld/too-simple/cmd/toosimple@latest
 ```
 
 在服务端的机器上生成测试用的自签证书（14 天有效），记下打印出来的指纹，再启动。密码自己定，至少 16 个字符：

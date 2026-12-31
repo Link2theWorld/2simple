@@ -1,3 +1,13 @@
+// Command toosimple is the server and client of Too Simple, an experimental
+// encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
+//
+//	toosimple cert                                create a self-signed test certificate
+//	toosimple server -listen :8445                start the server
+//	toosimple client -server HOST:8445 -pin HASH  open a local SOCKS5 port
+//
+// The shared password is read from the TS_PASSWORD environment variable.
+// This is a prototype without a security audit. Do not use it in production.
+//
 // toosimple 是 Too Simple 协议的验证版，只用来测试，不要当正式线路用。
 package main
 

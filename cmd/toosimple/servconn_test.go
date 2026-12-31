@@ -11,7 +11,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 
-	"toosimple/wire"
+	"github.com/Link2theWorld/too-simple/wire"
 )
 
 // opening 手工连上服务端，要一次填充，返回收到的帧类型。

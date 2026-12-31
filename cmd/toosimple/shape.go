@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"toosimple/wire"
+	"github.com/Link2theWorld/too-simple/wire"
 )
 
 // 上行整形：小数据按节奏表一拍一拍地发，每个 TLS 记录都以完整的 HTTP/2 帧结尾。
