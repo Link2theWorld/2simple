@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"io"
 	mr "math/rand/v2"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,5 +131,120 @@ func TestUDPFallback(t *testing.T) {
 	roundTrips(t, sock, echoServer(t), 20)
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("退回 TCP 花了 %v", d)
+	}
+}
+
+// relay 把 TCP 和 UDP 都转给 to；cut 之后 UDP 只进不出。
+func relay(t *testing.T, to string) (addr string, cut func()) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := net.ListenPacket("udp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close(); u.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				s, err := net.Dial("tcp", to)
+				if err != nil {
+					return
+				}
+				defer s.Close()
+				go io.Copy(s, c)
+				io.Copy(c, s)
+			}()
+		}
+	}()
+	var off atomic.Bool
+	go func() {
+		out := map[string]net.Conn{}
+		for b := make([]byte, 2<<10); ; {
+			n, from, err := u.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			if off.Load() {
+				continue
+			}
+			s := out[from.String()]
+			if s == nil {
+				if s, err = net.Dial("udp", to); err != nil {
+					return
+				}
+				defer s.Close()
+				out[from.String()] = s
+				go func() {
+					for b := make([]byte, 2<<10); ; {
+						n, err := s.Read(b)
+						if err != nil {
+							return
+						}
+						if !off.Load() {
+							u.WriteTo(b[:n], from)
+						}
+					}
+				}()
+			}
+			s.Write(b[:n])
+		}
+	}()
+	return l.Addr().String(), func() { off.Store(true) }
+}
+
+// UDP 用到一半突然不通：新的请求换 TCP，原来卡住的也要早点断开，好让应用重连。
+func TestUDPCut(t *testing.T) {
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	srv := l.Addr().String()
+	l.Close()
+	addr, cut := relay(t, srv)
+	sock := startPair(t, []string{"-listen", srv}, []string{"-server", addr, "-udp=always"})
+	e, _ := net.Listen("tcp", "127.0.0.1:0")
+	defer e.Close()
+	go func() {
+		for {
+			c, err := e.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); io.Copy(c, c) }()
+		}
+	}()
+	d, _ := proxy.SOCKS5("tcp", sock, nil, proxy.Direct)
+	ask := func(c net.Conn) error {
+		c.SetDeadline(time.Now().Add(12 * time.Second))
+		c.Write([]byte{0x16, 3, 1})
+		_, err := io.ReadFull(c, make([]byte, 3))
+		return err
+	}
+	open := func() net.Conn {
+		c, err := d.Dial("tcp", e.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	old := open()
+	if err := ask(old); err != nil {
+		t.Fatal(err)
+	}
+	cut()
+	for range 3 {
+		start := time.Now()
+		if err := ask(open()); err != nil || time.Since(start) > 3*time.Second {
+			t.Errorf("UDP 断了之后新的请求：%v，花了 %v", err, time.Since(start))
+		}
+	}
+	start := time.Now()
+	if err := ask(old); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("原来那条过了 %v 还卡着：%v", time.Since(start), err)
 	}
 }

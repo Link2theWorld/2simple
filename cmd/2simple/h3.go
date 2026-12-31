@@ -84,30 +84,56 @@ type h3conn struct {
 	alive atomic.Int64  // 最近一次收到数据的时间
 	bad   atomic.Bool   // 不要再开新的流
 	n     atomic.Int64  // 正开着几个流
+	ctl   []quicStream  // 开场时开的控制流，连接关了才能放
 }
 
 // newH3 开好控制流。和真浏览器一样，三个单向流都开。
 func newH3(ctx context.Context, q quicConn, rtt time.Duration) (*h3conn, error) {
+	h := &h3conn{q: q, rtt: rtt}
 	settings := appendVarint(nil, h3Settings)
 	settings = append(settings, byte(len(h3Hello)))
 	settings = append(settings, h3Hello...)
 	for _, b := range [][]byte{append([]byte{uniControl}, settings...), {uniEncoder}, {uniDecoder}} {
 		s, err := q.openUni(ctx)
 		if err == nil {
+			h.ctl = append(h.ctl, s)
 			_, err = s.Write(b)
 		}
 		if err != nil {
-			q.close()
+			h.close()
 			return nil, err
 		}
 	}
-	h := &h3conn{q: q, rtt: rtt}
 	h.alive.Store(time.Now().UnixNano())
 	return h, nil
 }
 
 // h3Hello 是设置帧的内容：不用动态表。
 var h3Hello = []byte{1, 0, 7, 0}
+
+func (h *h3conn) close() {
+	h.q.close()
+	for _, s := range h.ctl {
+		s.cancel(false, false)
+	}
+}
+
+const udpQuiet = 5 * time.Second
+
+// retire 不再用这条连接：手上的请求都完了就关掉；要是一直没有动静，就是断了，直接关，让应用早点重连。
+func (h *h3conn) retire() {
+	h.bad.Store(true)
+	if h.n.Load() == 0 {
+		h.close()
+		return
+	}
+	seen := h.alive.Load()
+	time.AfterFunc(udpQuiet, func() {
+		if h.alive.Load() == seen {
+			h.close()
+		}
+	})
+}
 
 func (h *h3conn) usable() bool {
 	select {
@@ -268,7 +294,9 @@ func (s *h3stream) Read(p []byte) (int, error) {
 func (s *h3stream) Close() error {
 	s.once.Do(func() {
 		s.q.cancel(!s.downEnd.Load(), !s.upEnd.Load())
-		s.h.n.Add(-1)
+		if s.h.n.Add(-1) == 0 && s.h.bad.Load() {
+			s.h.close()
+		}
 	})
 	return nil
 }

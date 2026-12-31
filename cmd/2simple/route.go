@@ -52,6 +52,7 @@ func (r *router) get(ctx context.Context) *h3conn {
 			return c
 		}
 		r.conn = nil
+		c.close() // 已经断了，把占着的放掉
 	}
 	if time.Now().Before(r.until) {
 		r.mu.Unlock()
@@ -141,7 +142,7 @@ func (r *router) report(c *h3conn, ok bool) {
 		return
 	}
 	r.strikes = 0
-	c.bad.Store(true)
+	c.retire()
 	r.conn = nil
 	r.rest()
 	log.Print("UDP 没有回音，先用 TCP")

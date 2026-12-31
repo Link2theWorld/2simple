@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -171,7 +172,7 @@ func TestClientCert(t *testing.T) {
 		}
 		h, err := cl.dialUDP(ctx)
 		if err == nil {
-			h.q.close()
+			h.close()
 		}
 		// 苹果系统遇到不对的证书不报错，自己反复重试，所以那边只会等到超时
 		if (err == nil) != c.want || errors.Is(err, context.DeadlineExceeded) && udpDefault == "off" {
@@ -188,4 +189,22 @@ func TestDomain(t *testing.T) {
 			t.Errorf("%v 得到 %q %v", c, got, err)
 		}
 	}
+}
+
+// udpPair 在本进程里起一个只收 UDP 的服务端，返回连它的客户端。
+func udpPair(t *testing.T) *client {
+	testCert(t, t.TempDir())
+	ca, k := testCA()
+	x, xk := issue(testName, false, ca, k)
+	pair := &certs{pair: &tls.Certificate{Certificate: [][]byte{x.Raw}, PrivateKey: xk, Leaf: x}, next: time.Now().Add(time.Hour)}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	s := &server{token: "x"}
+	if err := s.serveUDP(l.Addr(), pair, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	return &client{server: l.Addr().String(), name: testName, cc: "cubic"}
 }

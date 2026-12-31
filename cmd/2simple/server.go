@@ -131,11 +131,14 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
-	stop := context.AfterFunc(r.Context(), func() { c.Close() })
+	st := &stripes{room: min(h.Room, room)}
+	stop := context.AfterFunc(r.Context(), func() { // 客户端走了，各路可能都停在等回报上，要叫醒它们
+		c.Close()
+		st.stop()
+	})
 	defer stop()
 
 	rc := http.NewResponseController(w)
-	st := &stripes{}
 	if h.Room > 0 {
 		s.mu.Lock()
 		s.tunnels[h.ID] = st
@@ -287,7 +290,8 @@ func runServer(args []string) {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
-	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 16 << 20, MaxUploadBufferPerStream: 8 << 20, IdleTimeout: srv.IdleTimeout}
+	h2 := &http2.Server{MaxConcurrentStreams: 250, MaxUploadBufferPerConnection: 16 << 20, MaxUploadBufferPerStream: 8 << 20, IdleTimeout: srv.IdleTimeout,
+		WriteByteTimeout: time.Minute} // 客户端断了网，一个字节都发不出去，不用等系统十几分钟后才放弃
 	srv.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
 		"h2": func(hs *http.Server, c *tls.Conn, h http.Handler) {
 			sc := newServConn(c)
@@ -299,7 +303,7 @@ func runServer(args []string) {
 	}
 	if *udp {
 		if err := s.serveUDP(ln.Addr(), pair, srv.IdleTimeout); err != nil {
-			log.Fatal(err)
+			log.Print("UDP 端口用不了，只收 TCP: ", err)
 		}
 	}
 	log.Printf("服务端已启动 %s", ln.Addr())

@@ -492,6 +492,8 @@ type stripes struct {
 	in   *receiver
 	wg   sync.WaitGroup // 还在用原来那一路的协程
 	rest chan struct{}  // 收的方向分过路的话，原来那一路读完时关闭
+	room int            // 对方最多能替没到齐的数据留多少兆字节，0 是和自己一样
+	dead bool           // 隧道已经结束，不要再分路
 }
 
 func (s *stripes) get() (*sender, *receiver) {
@@ -512,7 +514,10 @@ func (s *stripes) receiver() *receiver {
 
 // stop 在隧道结束时叫停所有的路。
 func (s *stripes) stop() {
-	out, in := s.get()
+	s.mu.Lock()
+	s.dead = true
+	out, in := s.out, s.in
+	s.mu.Unlock()
 	if out != nil {
 		out.stop(io.ErrClosedPipe)
 	}
@@ -545,10 +550,18 @@ func (s *stripes) forward(w *wire.Writer, src io.Reader, on health, help func(*s
 	if _, err := pump(w, &bulk{r: src, health: on}, nil); err != errSplit {
 		return err
 	}
-	out := newSender(src, room<<20)
+	n := room
+	if s.room > 0 {
+		n = s.room
+	}
+	out := newSender(src, uint64(n)<<20)
 	s.mu.Lock()
 	s.out = out
+	dead := s.dead
 	s.mu.Unlock()
+	if dead {
+		return io.ErrClosedPipe
+	}
 	if err := w.Ext(wire.Start, 0, nil, false); err != nil {
 		return err
 	}

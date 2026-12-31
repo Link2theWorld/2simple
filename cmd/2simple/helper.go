@@ -59,7 +59,7 @@ func (p *helper) get(ctx context.Context, c *client) (opener, error) {
 // drop 要先锁 p.mu。
 func (p *helper) drop() {
 	if p.h3 != nil {
-		p.h3.q.close()
+		p.h3.close()
 	}
 	if p.h2 != nil {
 		p.h2.fail(errConnClosed)
