@@ -166,4 +166,4 @@ Not yet. It is a prototype without a security audit.
 
 ## License
 
-[GPL-3.0](LICENSE)
+[Apache-2.0](LICENSE)

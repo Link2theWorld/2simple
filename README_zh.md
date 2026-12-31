@@ -164,4 +164,4 @@ go build -tags appletls -o bin/ts-apple ./cmd/toosimple
 
 ## 许可
 
-[GPL-3.0](LICENSE)
+[Apache-2.0](LICENSE)
