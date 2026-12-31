@@ -33,13 +33,13 @@ EN = dict(
           ("Checking the client", "A token derived from a shared password with HMAC-SHA256, sent inside TLS.")],
     loss="When the network drops packets",
     loss_p=["BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, 2Simple notices this and restarts the fast phase.",
-            "It also keeps its receive windows large and spreads requests over up to three connections, so one gap does not hold up everything else.",
-            "On Apple devices, a large transfer is also shared by several TCP and UDP connections. Fast connections carry more, and late pieces are sent again on another one."],
+            "Several connections also carry one large transfer together. Fast connections carry more, and late pieces are sent again on another one, so one gap does not hold up everything else.",
+            "Traffic normally uses TCP. When the link is poor or TCP cannot connect, the Apple client switches to UDP by itself, and goes back to TCP if UDP does not answer."],
     faq="Questions",
     qa=[("Is it a new encryption algorithm?", "No. Encryption comes from TLS. 2Simple defines how connections are carried and framed inside it."),
         ("How is it different from a plain TLS tunnel?", "A plain TLS tunnel usually opens one TLS connection for every TCP connection. 2Simple puts many of them into a few HTTP/2 connections."),
         ("Which applications can use it?", "Any application that supports SOCKS5 and uses TCP. UDP applications are not supported."),
-        ("Which systems does it run on?", "Linux and macOS. It also compiles for Windows, but has not been tested there.")],
+        ("Which systems does it run on?", "Linux and macOS. It also compiles for Windows, but has not been tested there. There is no phone app.")],
     links=[("Source code", REPO), ("Go package reference", PKG), ("Apache-2.0 license", REPO + "/blob/main/LICENSE")],
 )
 ZH = dict(
@@ -68,13 +68,13 @@ ZH = dict(
           ("确认客户端", "用 HMAC-SHA256 从共同的密码算出令牌，在 TLS 里发送。")],
     loss="线路丢包时",
     loss_p=["BBR 只在连接开头快速提速一次，那时碰上丢包，速度就会定得太低。在 Linux 上，2Simple 发现这种情况会让它重新提速。",
-            "接收窗口也留得很大，请求最多分到三条连接上，一处缺口不会拖住全部。",
-            "在苹果设备上，大文件还会由几条 TCP 和 UDP 连接一起搬：快的多搬，迟到的那块换一条再发。"],
+            "一个大文件还会由几条连接一起搬：快的多搬，迟到的那块换一条再发，一处缺口不会拖住全部。",
+            "平时走 TCP。线路不好或者连不上时，苹果客户端自动改走 UDP；UDP 没有回应就换回 TCP。"],
     faq="常见问题",
     qa=[("这是新的加密算法吗？", "不是。加密由 TLS 完成，2Simple 规定的是连接在里面怎么装、怎么分帧。"),
         ("和普通的 TLS 隧道有什么不同？", "普通的 TLS 隧道通常每条 TCP 连接都单独开一条 TLS 连接，2Simple 把很多条放进少数几条 HTTP/2 连接里。"),
         ("哪些软件能用？", "支持 SOCKS5、走 TCP 的软件都能用。走 UDP 的软件不支持。"),
-        ("能在哪些系统上运行？", "Linux 和 macOS。Windows 能编译，还没测过。")],
+        ("能在哪些系统上运行？", "Linux 和 macOS。Windows 能编译，还没测过。没有手机应用。")],
     links=[("源代码", REPO), ("Go 包文档", PKG), ("Apache-2.0 许可", REPO + "/blob/main/LICENSE")],
 )
 
@@ -83,7 +83,7 @@ def page(t):
     r, url = t["root"], BASE + t["path"]
     ld = [{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": t["desc"],
            "url": url, "codeRepository": REPO, "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0",
-           "inLanguage": t["lang"], "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}]
+           "inLanguage": t["lang"], "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, HTTP/3, QUIC, SOCKS5"}]
     cells = lambda *b: "".join(f"<b>{x}</b>" for x in b)
     n = lambda k: t["one"] if k == 1 else t["many"].replace("{n}", str(k))
     demo = [("len", ["00", "05"]), ("padlen", ["00", "03"]), ("data", ["68", "65", "6c", "6c", "6f"]), ("pad", ["00"] * 3)]

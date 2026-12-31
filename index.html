@@ -20,7 +20,7 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": "2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.", "url": "https://link2theworld.github.io/2simple/", "codeRepository": "https://github.com/Link2theWorld/2simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "en", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": "2Simple is an open-source, experimental encrypted transport protocol written in Go. It carries TCP connections over TLS and HTTP/2, with a local SOCKS5 port.", "url": "https://link2theworld.github.io/2simple/", "codeRepository": "https://github.com/Link2theWorld/2simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "en", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, HTTP/3, QUIC, SOCKS5"}</script>
 </head>
 <body>
 <header class="wrap top">
@@ -77,8 +77,8 @@
   <section>
   <h2>When the network drops packets</h2>
   <p>BBR speeds up quickly only once, at the start of a connection. If packets are lost at that moment, it settles on a speed that is far too low. On Linux, 2Simple notices this and restarts the fast phase.</p>
-  <p>It also keeps its receive windows large and spreads requests over up to three connections, so one gap does not hold up everything else.</p>
-  <p>On Apple devices, a large transfer is also shared by several TCP and UDP connections. Fast connections carry more, and late pieces are sent again on another one.</p>
+  <p>Several connections also carry one large transfer together. Fast connections carry more, and late pieces are sent again on another one, so one gap does not hold up everything else.</p>
+  <p>Traffic normally uses TCP. When the link is poor or TCP cannot connect, the Apple client switches to UDP by itself, and goes back to TCP if UDP does not answer.</p>
   </section>
 
   <section class="qa">
@@ -90,7 +90,7 @@
   <h3>Which applications can use it?</h3>
   <p>Any application that supports SOCKS5 and uses TCP. UDP applications are not supported.</p>
   <h3>Which systems does it run on?</h3>
-  <p>Linux and macOS. It also compiles for Windows, but has not been tested there.</p>
+  <p>Linux and macOS. It also compiles for Windows, but has not been tested there. There is no phone app.</p>
   </section>
 </main>
 <footer class="wrap"><p><a href="https://github.com/Link2theWorld/2simple">Source code</a><a href="https://pkg.go.dev/github.com/Link2theWorld/2simple">Go package reference</a><a href="https://github.com/Link2theWorld/2simple/blob/main/LICENSE">Apache-2.0 license</a></p></footer>

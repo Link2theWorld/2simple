@@ -20,7 +20,7 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": "2Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。", "url": "https://link2theworld.github.io/2simple/zh/", "codeRepository": "https://github.com/Link2theWorld/2simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "zh-Hans", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, SOCKS5"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "2Simple", "description": "2Simple 是一个实验中的开源加密传输协议，用 Go 写成，把 TCP 连接放进 TLS 和 HTTP/2 里传输，在本机提供 SOCKS5 入口。", "url": "https://link2theworld.github.io/2simple/zh/", "codeRepository": "https://github.com/Link2theWorld/2simple", "programmingLanguage": "Go", "license": "https://www.apache.org/licenses/LICENSE-2.0", "inLanguage": "zh-Hans", "keywords": "encryption, encrypted transport protocol, encrypted tunnel, TLS, HTTP/2, HTTP/3, QUIC, SOCKS5"}</script>
 </head>
 <body>
 <header class="wrap top">
@@ -77,8 +77,8 @@
   <section>
   <h2>线路丢包时</h2>
   <p>BBR 只在连接开头快速提速一次，那时碰上丢包，速度就会定得太低。在 Linux 上，2Simple 发现这种情况会让它重新提速。</p>
-  <p>接收窗口也留得很大，请求最多分到三条连接上，一处缺口不会拖住全部。</p>
-  <p>在苹果设备上，大文件还会由几条 TCP 和 UDP 连接一起搬：快的多搬，迟到的那块换一条再发。</p>
+  <p>一个大文件还会由几条连接一起搬：快的多搬，迟到的那块换一条再发，一处缺口不会拖住全部。</p>
+  <p>平时走 TCP。线路不好或者连不上时，苹果客户端自动改走 UDP；UDP 没有回应就换回 TCP。</p>
   </section>
 
   <section class="qa">
@@ -90,7 +90,7 @@
   <h3>哪些软件能用？</h3>
   <p>支持 SOCKS5、走 TCP 的软件都能用。走 UDP 的软件不支持。</p>
   <h3>能在哪些系统上运行？</h3>
-  <p>Linux 和 macOS。Windows 能编译，还没测过。</p>
+  <p>Linux 和 macOS。Windows 能编译，还没测过。没有手机应用。</p>
   </section>
 </main>
 <footer class="wrap"><p><a href="https://github.com/Link2theWorld/2simple">源代码</a><a href="https://pkg.go.dev/github.com/Link2theWorld/2simple">Go 包文档</a><a href="https://github.com/Link2theWorld/2simple/blob/main/LICENSE">Apache-2.0 许可</a></p></footer>
