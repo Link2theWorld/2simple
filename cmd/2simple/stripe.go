@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"sync"
 	"time"
 
@@ -13,14 +15,17 @@ import (
 // 所以快的自然多搬。某一条卡住了，它手上的块由别的连接再发一遍。平时不分路，什么都不多花。
 
 const (
-	room       = 16      // 替没到齐的数据最多留多少兆字节
-	bulkAfter  = 1 << 20 // 传了这么多才考虑分路
-	slowAfter  = 1500 * time.Millisecond
-	slowRate   = 2.5e6 // 搬了好一会儿，每秒还不到这么多字节，也分路试试
-	starvedFor = 200 * time.Millisecond
-	pausedFor  = 1500 * time.Millisecond
-	ackEvery   = 128 << 10
-	staleLeast = 250 * time.Millisecond
+	room        = 16      // 替没到齐的数据最多留多少兆字节
+	bulkAfter   = 1 << 20 // 传了这么多才考虑分路
+	slowAfter   = 1500 * time.Millisecond
+	slowAtLeast = 4 << 20 // 没丢包的慢多半是别的原因，数据真的很多才试
+	tcpEnough   = 6e6     // 走 TCP 又丢包时，每秒有这么多字节就不分路
+	slowRate    = 2.5e6   // 搬了好一会儿，每秒还不到这么多字节，也分路试试
+	starvedFor  = 200 * time.Millisecond
+	pausedFor   = 1500 * time.Millisecond
+	ackEvery    = 64 << 10 // 一路上到了这么多就报告一次
+	ackWait     = 40 * time.Millisecond
+	staleLeast  = 250 * time.Millisecond
 )
 
 var (
@@ -33,16 +38,46 @@ type chunk struct {
 	data  []byte
 	owner *path
 	sent  time.Time
-	again bool // 发过不止一遍，不用来估算时间
+	again bool // 发过不止一遍
+	there bool // 对方已经收到
 }
 
-// path 是其中一路。
-type path struct{ w *wire.Writer }
+// path 是其中一路，两头各有一个。每一路上对方都会报告这一路总共到了多少，
+// 所以发的一方知道每一路快慢如何、哪些块已经到了，慢的路上只放很少的数据，不会让大家等它。
+type path struct {
+	// 发的一方用，由 sender.mu 保护
+	told  bool
+	sent  uint64
+	seen  uint64 // 对方说到了这么多
+	rate  float64
+	lat   time.Duration // 最近一块从发出到得知收到，大约多久
+	last  time.Time
+	marks []mark
+
+	// 收的一方用，由 receiver.mu 保护
+	got, reported uint64
+	since         time.Time // 从什么时候起有还没报告的
+}
+
+// mark 记着一块在这一路上发出时的情况。
+type mark struct {
+	c    *chunk
+	end  uint64
+	seen uint64
+	at   time.Time
+}
+
+// health 是所在连接的情况。
+type health struct {
+	lossy  func() bool // 线路是不是在丢包，不知道就留空
+	enough float64     // 丢包时每秒已经能搬这么多字节，就不用别的连接帮忙；0 是不管多快都要
+	least  int         // 没看到丢包，只是慢的话，传了这么多才试着分路
+}
 
 // bulk 数着搬了多少，发现数据很多、又是被线路拖慢的，就让 Read 返回 errSplit。
 type bulk struct {
-	r     io.Reader
-	lossy func() bool // 线路是不是在丢包，不知道就留空
+	r io.Reader
+	health
 	total int
 	n     int           // 从 start 起搬了多少
 	start time.Time     // 从什么时候起一直有数据在搬
@@ -52,7 +87,7 @@ type bulk struct {
 
 func (b *bulk) Read(p []byte) (int, error) {
 	now := time.Now()
-	if b.last.IsZero() || now.Sub(b.last) > pausedFor { // 对方停下不收，也重新算
+	if b.last.IsZero() || now.Sub(b.last) > pausedFor && !b.bad() { // 对方停下不收，也重新算；线路丢包时多半是堵住了，不算
 		b.start, b.n, b.idle = now, 0, 0
 	}
 	if b.due(now) {
@@ -71,11 +106,20 @@ func (b *bulk) Read(p []byte) (int, error) {
 
 func (b *bulk) due(now time.Time) bool {
 	d := now.Sub(b.start)
-	if b.total < bulkAfter && d < slowAfter || d < 200*time.Millisecond || b.idle*2 > d {
+	if d < 200*time.Millisecond || b.idle*2 > d {
 		return false
 	}
-	return b.lossy != nil && b.lossy() || d > slowAfter && float64(b.n) < slowRate*d.Seconds()
+	rate := float64(b.n) / d.Seconds()
+	if b.bad() {
+		if b.enough > 0 {
+			return d > slowAfter && rate < b.enough
+		}
+		return b.total >= bulkAfter || d > slowAfter
+	}
+	return b.total >= max(bulkAfter, b.least) && d > slowAfter && rate < slowRate
 }
+
+func (b *bulk) bad() bool { return b.lossy != nil && b.lossy() }
 
 // sender 是分路发送的一方。
 type sender struct {
@@ -87,18 +131,18 @@ type sender struct {
 	reading bool
 	next    uint64
 	acked   uint64
-	wait    []*chunk // 发了还没确认的，按位置排
+	wait    []*chunk // 按位置排，最前面的一定还没到
 	eof     bool
 	err     error
-	paths   int
-	lag     time.Duration // 一块从发出到确认大概多久
-	quick   time.Duration // 最快的一块花了多久
+	paths   map[*path]bool
+	lost    int           // 有几块要换一路重发
+	base    time.Duration // 最快的一块花了多久
 	done    chan struct{}
 	closed  bool
 }
 
 func newSender(src io.Reader, window uint64) *sender {
-	s := &sender{src: src, window: window, lag: time.Second, done: make(chan struct{})}
+	s := &sender{src: src, window: window, paths: map[*path]bool{}, done: make(chan struct{})}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -119,34 +163,83 @@ func (s *sender) stop(err error) {
 	s.mu.Unlock()
 }
 
-// ack 记下对方收齐到哪了。
-func (s *sender) ack(at uint64) {
+// ack 记下对方收齐到了 at，其中 p 这一路总共到了 got。
+func (s *sender) ack(p *path, at, got uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if at <= s.acked || at > s.next {
-		return
+	if at > s.next || got > p.sent {
+		return errors.New("分路帧不对")
 	}
-	s.acked = at
-	i := 0
-	for i < len(s.wait) && s.wait[i].at+uint64(len(s.wait[i].data)) <= at {
-		if c := s.wait[i]; !c.again {
-			d := time.Since(c.sent)
-			s.lag = (7*s.lag + d) / 8
-			if s.quick == 0 || d < s.quick {
-				s.quick = d
+	now, i := time.Now(), 0
+	for ; i < len(p.marks) && p.marks[i].end <= got; i++ {
+		m := &p.marks[i]
+		if c := m.c; !c.there {
+			c.there, c.data = true, nil
+			if c.owner == nil {
+				s.lost--
 			}
 		}
-		s.wait[i] = nil
-		i++
+		d := max(now.Sub(m.at), time.Millisecond)
+		p.lat = d
+		if s.base == 0 || d < s.base {
+			s.base = d
+		}
+		if i+1 == len(p.marks) || p.marks[i+1].end > got {
+			// 速度取最近两秒左右里最好的
+			old := p.rate * math.Exp2(-now.Sub(p.last).Seconds()/2)
+			p.rate, p.last = max(old, float64(got-m.seen)/d.Seconds()), now
+		}
 	}
-	s.wait = s.wait[i:]
+	p.marks = p.marks[i:]
+	p.seen = max(p.seen, got)
+	s.acked = max(s.acked, at)
+	for len(s.wait) > 0 && (s.wait[0].there || s.wait[0].at < s.acked) {
+		if c := s.wait[0]; !c.there && c.owner == nil {
+			s.lost--
+		}
+		s.wait[0].there = true
+		s.wait[0].data = nil
+		s.wait = s.wait[1:]
+	}
 	if s.eof && s.acked == s.next {
 		s.finish(nil)
 	}
 	s.cond.Broadcast()
+	return nil
 }
 
-// take 给 p 找下一块要搬的：先搬断掉的那路留下的，再搬新的；都没有就帮忙重发拖得太久的。
+// limit 是 p 上最多能有多少还没到的数据。快的多放一些，补发丢掉的包也要时间；
+// 已经在排队的只放来回两趟能搬走的量，免得大家等它。
+func (s *sender) limit(p *path) uint64 {
+	if len(s.paths) == 1 {
+		return s.window
+	}
+	base := s.base
+	if base == 0 {
+		base = staleLeast
+	}
+	if p.rate == 0 {
+		return 8 * wire.MaxChunk
+	}
+	trips := 2.0
+	if p.lat <= 3*base {
+		trips = 5
+	}
+	return uint64(trips*p.rate*base.Seconds()) + 2*wire.MaxChunk
+}
+
+// give 把 c 交给 p。要先锁 s.mu。
+func (s *sender) give(p *path, c *chunk) *chunk {
+	if c.owner == nil && c.again {
+		s.lost--
+	}
+	c.owner, c.sent = p, time.Now()
+	p.sent += uint64(len(c.data))
+	p.marks = append(p.marks, mark{c, p.sent, p.seen, c.sent})
+	return &chunk{at: c.at, data: c.data}
+}
+
+// take 给 p 找下一块要搬的：先搬断掉的那路留下的，再搬别人拖得太久的，然后是新的。
 // 返回空的表示都搬完了或者出错了。
 func (s *sender) take(p *path) *chunk {
 	s.mu.Lock()
@@ -155,14 +248,21 @@ func (s *sender) take(p *path) *chunk {
 		if s.closed {
 			return nil
 		}
-		now := time.Now()
-		for _, c := range s.wait {
-			if c.owner == nil {
-				c.owner, c.sent, c.again = p, now, true
-				return c
+		if s.lost > 0 {
+			for _, c := range s.wait {
+				if c.owner == nil && !c.there {
+					return s.give(p, c)
+				}
 			}
 		}
-		if !s.eof && !s.reading && s.next-s.acked < s.window {
+		free := p.sent-p.seen < s.limit(p)
+		full := s.next-s.acked >= s.window
+		c, sleep := s.late(p, full || s.eof)
+		if c != nil && free {
+			c.again = true
+			return s.give(p, c)
+		}
+		if free && !s.eof && !s.reading && !full {
 			s.reading = true
 			s.mu.Unlock()
 			b := make([]byte, wire.MaxChunk)
@@ -170,9 +270,9 @@ func (s *sender) take(p *path) *chunk {
 			s.mu.Lock()
 			s.reading = false
 			s.cond.Broadcast()
-			var c *chunk
+			c = nil
 			if n > 0 {
-				c = &chunk{at: s.next, data: b[:n:n], owner: p, sent: time.Now()}
+				c = &chunk{at: s.next, data: b[:n:n], owner: p}
 				s.next += uint64(n)
 				s.wait = append(s.wait, c)
 			}
@@ -185,30 +285,15 @@ func (s *sender) take(p *path) *chunk {
 				s.finish(err)
 			}
 			if c != nil && !s.closed {
-				return c
-			}
-			if s.eof {
-				return &chunk{at: s.next} // 告诉对方一共多少
+				return s.give(p, c)
 			}
 			continue
 		}
-		// 没有新的可搬了：看看有没有别人搬得太久的
-		stale, sleep := 2*s.lag, time.Duration(-1)
-		if s.next-s.acked >= s.window { // 都在等最老的那块，早点帮忙
-			stale = min(s.lag, 2*s.quick)
+		if s.eof && !p.told { // 告诉对方一共多少，每一路都说一遍，免得刚好卡在某一路上
+			p.told = true
+			return &chunk{at: s.next}
 		}
-		stale = max(stale, staleLeast)
-		for _, c := range s.wait {
-			if c.owner == p {
-				continue
-			}
-			if sleep = stale - now.Sub(c.sent); sleep > 0 {
-				break
-			}
-			c.owner, c.sent, c.again = p, now, true
-			return c
-		}
-		if sleep < 0 {
+		if sleep <= 0 {
 			s.cond.Wait()
 			continue
 		}
@@ -218,13 +303,46 @@ func (s *sender) take(p *path) *chunk {
 	}
 }
 
+// late 找一块别人拖得太久、值得由 p 再发一遍的；暂时没有的话，返回过多久再来看。
+// tight 表示已经没有新数据可发，都在等它。要先锁 s.mu。
+func (s *sender) late(p *path, tight bool) (*chunk, time.Duration) {
+	var fast time.Duration
+	for q := range s.paths {
+		if q.lat > 0 && (fast == 0 || q.lat < fast) {
+			fast = q.lat
+		}
+	}
+	stale := max(2*staleLeast, 3*fast)
+	if tight {
+		stale = max(staleLeast, 2*fast)
+	}
+	if fast > 0 && (p.lat == 0 || p.lat > 2*fast) { // 自己也慢，除非实在没人管，不去添乱
+		stale *= 4
+	}
+	now, sleep := time.Now(), time.Duration(0)
+	for _, c := range s.wait {
+		if c.there || c.owner == p {
+			continue
+		}
+		left := stale - now.Sub(c.sent)
+		if left <= 0 {
+			return c, 0
+		}
+		if sleep == 0 || left < sleep {
+			sleep = left
+		}
+		if !c.again { // 后面的只会更晚
+			break
+		}
+	}
+	return nil, sleep
+}
+
 // run 用 w 这一路搬，直到全部搬完；这一路断了就把手上的块让出来。
-func (s *sender) run(w *wire.Writer) error {
-	p := &path{w}
+func (s *sender) run(p *path, w *wire.Writer) error {
 	s.mu.Lock()
-	s.paths++
+	s.paths[p] = true
 	s.mu.Unlock()
-	told := false
 	for {
 		c := s.take(p)
 		if c == nil {
@@ -233,22 +351,18 @@ func (s *sender) run(w *wire.Writer) error {
 		var err error
 		if len(c.data) > 0 {
 			err = w.Ext(wire.Chunk, c.at, c.data, false)
-		}
-		s.mu.Lock()
-		eof, total := s.eof, s.next
-		s.mu.Unlock()
-		if err == nil && eof && !told { // 每一路都说一遍，免得刚好卡在某一路上
-			told = true
-			err = w.Ext(wire.End, total, nil, false)
+		} else {
+			err = w.Ext(wire.End, c.at, nil, false)
 		}
 		if err != nil {
 			s.mu.Lock()
 			for _, c := range s.wait {
-				if c.owner == p {
-					c.owner = nil
+				if c.owner == p && !c.there {
+					c.owner, c.again = nil, true
+					s.lost++
 				}
 			}
-			if s.paths--; s.paths == 0 {
+			if delete(s.paths, p); len(s.paths) == 0 {
 				s.finish(errNoPath)
 			}
 			s.cond.Broadcast()
@@ -293,9 +407,16 @@ func (r *receiver) stop(err error) {
 	r.mu.Unlock()
 }
 
-func (r *receiver) add(at uint64, d []byte) error {
+func (r *receiver) add(p *path, at uint64, d []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if p.got == p.reported {
+		p.since = time.Now()
+		time.AfterFunc(ackWait, r.cond.Broadcast)
+	}
+	if p.got += uint64(len(d)); p.got-p.reported >= ackEvery {
+		r.cond.Broadcast()
+	}
 	if r.closed || at < r.next || len(d) == 0 || r.have[at] != nil {
 		return nil // 重复的
 	}
@@ -344,17 +465,19 @@ func (r *receiver) write(dst io.Writer) {
 	}
 }
 
-// acks 在 w 这一路上报告收齐到哪了，直到收完或者这一路断了。
-func (r *receiver) acks(w *wire.Writer) {
+// acks 在 w 这一路上报告收齐到哪了、这一路到了多少，直到收完或者这一路断了。
+func (r *receiver) acks(p *path, w *wire.Writer) {
 	var told uint64
 	for {
 		r.mu.Lock()
-		for !r.closed && r.next-told < ackEvery {
+		for !r.closed && r.next-told < 2*ackEvery && p.got-p.reported < ackEvery && (p.got == p.reported || time.Since(p.since) < ackWait) {
 			r.cond.Wait()
 		}
 		at, closed, err := r.next, r.closed, r.err
+		p.reported = p.got
+		got := binary.BigEndian.AppendUint64(nil, p.got)
 		r.mu.Unlock()
-		if closed && err != nil || w.Ext(wire.Ack, at, nil, false) != nil || closed {
+		if closed && err != nil || w.Ext(wire.Ack, at, got, false) != nil || closed {
 			return
 		}
 		told = at
@@ -364,6 +487,7 @@ func (r *receiver) acks(w *wire.Writer) {
 // stripes 是一条隧道两个方向的分路情况。
 type stripes struct {
 	mu   sync.Mutex
+	main path // 原来那一路
 	out  *sender
 	in   *receiver
 	wg   sync.WaitGroup // 还在用原来那一路的协程
@@ -397,16 +521,17 @@ func (s *stripes) stop() {
 	}
 }
 
-func (s *stripes) ext(kind byte, at uint64, d []byte) error {
+// ext 处理 p 这一路上收到的分路帧。
+func (s *stripes) ext(p *path, kind byte, at uint64, d []byte) error {
 	out, in := s.get()
 	switch {
 	case kind == wire.Start:
 		return errSplit
-	case kind == wire.Ack && out != nil:
-		out.ack(at)
+	case kind == wire.Ack && out != nil && len(d) == 8:
+		return out.ack(p, at, binary.BigEndian.Uint64(d))
 	case kind == wire.Ack && at == 0:
 	case kind == wire.Chunk && in != nil:
-		return in.add(at, d)
+		return in.add(p, at, d)
 	case kind == wire.End && in != nil:
 		in.end(at)
 	default:
@@ -416,8 +541,8 @@ func (s *stripes) ext(kind byte, at uint64, d []byte) error {
 }
 
 // forward 把 src 的数据发到 w。数据很多、线路又不好的时候改成分路，并用 help 找别的连接来帮忙。
-func (s *stripes) forward(w *wire.Writer, src io.Reader, lossy func() bool, help func(*sender)) error {
-	if _, err := pump(w, &bulk{r: src, lossy: lossy}, nil); err != errSplit {
+func (s *stripes) forward(w *wire.Writer, src io.Reader, on health, help func(*sender)) error {
+	if _, err := pump(w, &bulk{r: src, health: on}, nil); err != errSplit {
 		return err
 	}
 	out := newSender(src, room<<20)
@@ -427,7 +552,7 @@ func (s *stripes) forward(w *wire.Writer, src io.Reader, lossy func() bool, help
 	if err := w.Ext(wire.Start, 0, nil, false); err != nil {
 		return err
 	}
-	s.wg.Go(func() { out.run(w) })
+	s.wg.Go(func() { out.run(&s.main, w) })
 	if help != nil {
 		go help(out)
 	}
@@ -437,7 +562,7 @@ func (s *stripes) forward(w *wire.Writer, src io.Reader, lossy func() bool, help
 
 // collect 把 r 收到的写给 dst，直到全部收完。对方中途改成分路时调用一次 split。
 func (s *stripes) collect(r *wire.Reader, dst io.Writer, split func(*receiver)) error {
-	r.OnExt = s.ext
+	r.OnExt = func(kind byte, at uint64, d []byte) error { return s.ext(&s.main, kind, at, d) }
 	if _, err := pump(dst, r, nil); err != errSplit {
 		return err
 	}
@@ -460,16 +585,18 @@ func (s *stripes) collect(r *wire.Reader, dst io.Writer, split func(*receiver)) 
 
 // carry 用一条额外的连接帮忙搬，直到搬完或者这条连接断了。
 func (s *stripes) carry(w *wire.Writer, r *wire.Reader, send bool) {
-	r.OnExt = s.ext
+	p := new(path)
+	r.OnExt = func(kind byte, at uint64, d []byte) error { return s.ext(p, kind, at, d) }
 	got := make(chan struct{})
 	go func() {
 		defer close(got)
 		pump(io.Discard, r, nil)
 	}()
-	if out, in := s.get(); send {
-		out.run(w)
+	if send {
+		out, _ := s.get()
+		out.run(p, w)
 	} else {
-		in.acks(w)
+		s.receiver().acks(p, w)
 	}
 	if w.CloseWrite() != nil {
 		return

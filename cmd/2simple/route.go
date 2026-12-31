@@ -14,9 +14,11 @@ import (
 	"github.com/Link2theWorld/2simple/wire"
 )
 
-// router 给每条隧道挑走 UDP 还是 TCP。平时走 UDP；连不上、没回音就马上换 TCP，过一阵再试 UDP。
+// router 给每条隧道挑走 UDP 还是 TCP。平时走 TCP；线路丢包或者 TCP 连不上时走 UDP，
+// UDP 连不上、没回音就马上换回 TCP，过一阵再试。
 type router struct {
 	dial func(context.Context) (*h3conn, error) // 空的话只用 TCP
+	want func() bool                            // 现在该不该用 UDP
 
 	mu      sync.Mutex
 	conn    *h3conn
@@ -36,9 +38,11 @@ const (
 	replyWait  = 600 * time.Millisecond // 除了来回时间，再给目标网站留多少时间
 )
 
+func (r *router) wanted() bool { return r.dial != nil && r.want() }
+
 // get 返回能用的 UDP 连接，没有就返回空的，并在后台去连。
 func (r *router) get(ctx context.Context) *h3conn {
-	if r.dial == nil {
+	if !r.wanted() {
 		return nil
 	}
 	r.mu.Lock()
@@ -74,13 +78,20 @@ func (r *router) get(ctx context.Context) *h3conn {
 
 // late 等正在拨的 UDP 连接。
 func (r *router) late(ctx context.Context) *h3conn {
+	ctx, stop := context.WithTimeout(ctx, udpLate)
+	defer stop()
+	return r.race(ctx, nil)
+}
+
+// race 等正在拨的 UDP 连接，tcp 先好了就不等了。
+func (r *router) race(ctx context.Context, tcp <-chan struct{}) *h3conn {
 	r.mu.Lock()
 	done := r.dialing
 	r.mu.Unlock()
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(udpLate):
+		case <-tcp:
 		case <-ctx.Done():
 		}
 	}
@@ -212,10 +223,16 @@ func (p *pool) start(ctx context.Context, fields []hpack.HeaderField) (tunnel, e
 // tunnel 建一条隧道。
 func (c *client) tunnel(ctx context.Context, hello wire.Hello, early []byte, last bool) (*lane, error) {
 	h := c.route.get(ctx)
+	if h == nil && c.route.wanted() {
+		h = c.route.race(ctx, c.pool.warm())
+	}
 	if h == nil {
 		l, err := c.request(ctx, &c.pool, hello, early, last)
 		if errors.As(err, new(errNotSent)) { // TCP 连不上，也许 UDP 这时候连上了
-			if h = c.route.late(ctx); h != nil {
+			if h = c.route.get(ctx); h == nil {
+				h = c.route.late(ctx)
+			}
+			if h != nil {
 				return c.request(ctx, h, hello, early, last)
 			}
 		}

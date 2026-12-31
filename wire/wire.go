@@ -1,5 +1,6 @@
 // Package wire implements the wire format of 2Simple, an experimental
-// encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
+// encrypted transport protocol that carries TCP connections over TLS and HTTP/2
+// or HTTP/3.
 //
 // Each tunnel is one HTTP/2 POST. The request body carries upstream data, the
 // response body carries downstream data, and both are sequences of frames:
@@ -7,7 +8,8 @@
 //	data length (2) | padding length (2) | data | padding
 //
 // A frame with data length 0 ends that direction cleanly. The destination
-// address is encoded in a request header; see [Hello].
+// address is encoded in a request header; see [Hello]. A large transfer can be
+// cut into numbered chunks and carried by several connections; see [Chunk].
 //
 // 以下是普通话说明。
 //
@@ -19,7 +21,7 @@
 //	数据长度的最高位是 1，表示数据用字典压缩过，见 pack；只有上行的第一帧会这样。
 //	数据长度为 0 的帧表示这个方向正常结束；没见到它就断了，算意外中断。
 //
-// 目标地址编码后放在请求头里，见 Hello；也可以把应用最早的一段数据一起放进去。
+// 目标地址编码后放在请求头里，见 Hello。大流量时数据可以切成小块由几条连接一起搬，见 Chunk。
 //
 // 每个方向开头的几帧带随机长度的填充，之后填充长度都是 0。
 package wire
@@ -46,7 +48,7 @@ const (
 	Start = 1 + iota // 从这里开始，这个方向的数据都用 Chunk 发
 	Chunk            // 一块数据
 	End              // 一共就这么多
-	Ack              // 到这个位置之前都收齐了
+	Ack              // 到这个位置之前都收齐了，数据是这一路上一共收到多少(8)
 )
 
 const (

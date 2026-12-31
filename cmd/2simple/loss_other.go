@@ -4,4 +4,4 @@ package main
 
 import "syscall"
 
-func lossy(syscall.RawConn) bool { return false }
+func losses(syscall.RawConn) (gaps, in, again, out uint64) { return }

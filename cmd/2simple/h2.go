@@ -524,6 +524,7 @@ type pool struct {
 	dialing chan struct{} // 正在拨号时不为空，拨完关闭
 	lossy   time.Time     // 最近一次看到线路丢包
 	err     error
+	failed  time.Time // 最近一次没拨通
 }
 
 const (
@@ -655,19 +656,38 @@ func (p *pool) get(ctx context.Context) (*h2conn, error) {
 	}
 }
 
+// bad 表示线路在丢包，或者最近连不上。
+func (p *pool) bad() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	bad := time.Since(p.lossy) < lossyFor
+	for _, h := range p.conns {
+		if _, now := h.look(bad); now {
+			p.lossy, bad = time.Now(), true
+		}
+	}
+	return bad || time.Since(p.failed) < lossyFor
+}
+
 // refill 在名额用完之后先备好下一条，免得下次要用时才拨号。
-func (p *pool) refill() {
+func (p *pool) refill() { p.warm() }
+
+// warm 保证有连接可用，或者正在拨；返回的通道在可以用了（或者没拨通）的时候关闭。
+func (p *pool) warm() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, h := range p.conns {
 		if h.spare() > 0 {
-			return
+			ready := make(chan struct{})
+			close(ready)
+			return ready
 		}
 	}
 	if p.dialing == nil {
 		p.dialing = make(chan struct{})
 		go p.connect(p.dialing)
 	}
+	return p.dialing
 }
 
 func (p *pool) connect(done chan struct{}) {
@@ -676,7 +696,9 @@ func (p *pool) connect(done chan struct{}) {
 	h, err := p.dial(ctx)
 	p.mu.Lock()
 	if p.err = err; err == nil {
-		p.conns = append(p.conns, h)
+		p.conns, p.failed = append(p.conns, h), time.Time{}
+	} else {
+		p.failed = time.Now()
 	}
 	p.dialing = nil
 	p.mu.Unlock()

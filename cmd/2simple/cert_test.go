@@ -173,7 +173,8 @@ func TestClientCert(t *testing.T) {
 		if err == nil {
 			h.q.close()
 		}
-		if (err == nil) != c.want || errors.Is(err, context.DeadlineExceeded) {
+		// 苹果系统遇到不对的证书不报错，自己反复重试，所以那边只会等到超时
+		if (err == nil) != c.want || errors.Is(err, context.DeadlineExceeded) && udpDefault == "off" {
 			t.Errorf("%s，UDP：%v", c.name, err)
 		}
 		stop()

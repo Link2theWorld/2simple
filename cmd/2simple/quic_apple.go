@@ -20,7 +20,7 @@ import (
 )
 
 // 系统自带的 QUIC，握手和系统的网页组件一致，所以默认就用。
-const udpDefault = true
+const udpDefault = "auto"
 
 func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
 	host, port, err := net.SplitHostPort(c.server)

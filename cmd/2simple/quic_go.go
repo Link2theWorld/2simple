@@ -12,7 +12,7 @@ import (
 )
 
 // 没有系统组件可用的平台上只拿来测试，握手的样子和浏览器不同，所以默认不开。
-const udpDefault = false
+const udpDefault = "off"
 
 func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
 	t := &tls.Config{ServerName: c.name, NextProtos: []string{"h3"}, RootCAs: roots}

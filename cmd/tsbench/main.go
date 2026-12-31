@@ -61,6 +61,11 @@ func serve(addr, cc string) {
 					n -= int64(m)
 				}
 				c.Write(h.Sum(nil))
+			case strings.HasPrefix(line, "push "): // 收满 n 字节就回摘要，不靠半关闭
+				fmt.Sscan(line[5:], &n)
+				h := sha256.New()
+				io.CopyN(h, r, n)
+				c.Write(h.Sum(nil))
 			case line == "hash\n": // 收到对方关闭写方向为止，再回摘要：顺便测半关闭
 				h := sha256.New()
 				io.Copy(h, r)
@@ -95,14 +100,22 @@ func down(d dialer, n int64) (time.Duration, error) {
 	return el, nil
 }
 
-func up(d dialer, n int64) (time.Duration, error) {
+func up(d dialer, n int64) (time.Duration, error)   { return send(d, n, true) }
+func push(d dialer, n int64) (time.Duration, error) { return send(d, n, false) }
+
+// send 发 n 字节并核对对方回的摘要。half 为真时靠关闭写方向告诉对方发完了。
+func send(d dialer, n int64, half bool) (time.Duration, error) {
 	t := time.Now()
 	c, err := d()
 	if err != nil {
 		return 0, err
 	}
 	defer c.Close()
-	fmt.Fprint(c, "hash\n")
+	if half {
+		fmt.Fprint(c, "hash\n")
+	} else {
+		fmt.Fprintf(c, "push %d\n", n)
+	}
 	h := sha256.New()
 	w := io.MultiWriter(c, h)
 	for left := n; left > 0; {
@@ -112,7 +125,9 @@ func up(d dialer, n int64) (time.Duration, error) {
 		}
 		left -= int64(m)
 	}
-	c.(interface{ CloseWrite() error }).CloseWrite()
+	if half {
+		c.(interface{ CloseWrite() error }).CloseWrite()
+	}
 	sum := make([]byte, 32)
 	if _, err := io.ReadFull(c, sum); err != nil {
 		return 0, err
@@ -159,11 +174,8 @@ func main() {
 	n := int64(*mb * 1e6)
 	var fail atomic.Int64
 	switch mode {
-	case "down", "up":
-		fn := down
-		if mode == "up" {
-			fn = up
-		}
+	case "down", "up", "push":
+		fn := map[string]func(dialer, int64) (time.Duration, error){"down": down, "up": up, "push": push}[mode]
 		t := time.Now()
 		var wg sync.WaitGroup
 		for range *par {

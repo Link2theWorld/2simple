@@ -119,12 +119,12 @@ func roundTrips(t *testing.T, sock, target string, n int) {
 }
 
 func TestUDPTunnel(t *testing.T) {
-	roundTrips(t, startPair(t, nil, []string{"-udp"}), echoServer(t), 60)
+	roundTrips(t, startPair(t, nil, []string{"-udp=always"}), echoServer(t), 60)
 }
 
 // 服务端不收 UDP 时要自动退回 TCP，而且不能让应用等太久。
 func TestUDPFallback(t *testing.T) {
-	sock := startPair(t, []string{"-udp=false"}, []string{"-udp"})
+	sock := startPair(t, []string{"-udp=false"}, []string{"-udp=always"})
 	start := time.Now()
 	roundTrips(t, sock, echoServer(t), 20)
 	if d := time.Since(start); d > 3*time.Second {

@@ -1,5 +1,6 @@
 // Command 2simple is the server and client of 2Simple, an experimental
-// encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
+// encrypted transport protocol that carries TCP connections over TLS and HTTP/2
+// or HTTP/3.
 //
 //	2simple server -listen :8445 -name DOMAIN -cert FILE -key FILE  start the server
 //	2simple client -server DOMAIN:8445                              open a local SOCKS5 port

@@ -159,7 +159,7 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		defer close(upDone)
 		if st.collect(wire.NewReader(r.Body), c, func(in *receiver) {
 			if down.Keep() {
-				st.wg.Go(func() { in.acks(down) })
+				st.wg.Go(func() { in.acks(&st.main, down) })
 			}
 		}) != nil {
 			c.Close()
@@ -181,8 +181,8 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		if lossy, _ := r.Context().Value(lossKey{}).(func() bool); lossy != nil && h.Room > 0 {
-			err = st.forward(down, gather{c}, lossy, nil)
+		if on := healthOf(r.Context()); on.lossy != nil && h.Room > 0 {
+			err = st.forward(down, gather{c}, on, nil)
 		} else {
 			_, err = pump(down, gather{c}, nil)
 		}
@@ -204,6 +204,17 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		}
 	case <-time.After(halfCloseWait):
 	}
+}
+
+// healthOf 说出这个请求所在的连接怎么样。
+func healthOf(ctx context.Context) health {
+	if f, ok := ctx.Value(lossKey{}).(func() bool); ok {
+		return health{lossy: f, least: slowAtLeast}
+	}
+	if c, ok := ctx.Value(connKey{}).(*servConn); ok {
+		return health{lossy: func() bool { return leaky(c.Conn) }, enough: tcpEnough, least: slowAtLeast}
+	}
+	return health{}
 }
 
 // accept 写好响应头，返回写下行用的。

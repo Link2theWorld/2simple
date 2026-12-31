@@ -6,7 +6,7 @@ set -u
 kind=${1:-go}; here=$(cd "$(dirname "$0")/.." && pwd); B=${BIN:-$here/bin}
 S=$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
 if [ "$kind" = go ]; then o=0; else o=10; fi
-case ${2:-} in tcp) way=-udp=false; o=$((o+1));; udp) way=-udp; o=$((o+2));; *) way=;; esac
+case ${2:-} in tcp) way=-udp=off; o=$((o+1));; udp) way=-udp=always; o=$((o+2));; *) way=;; esac
 srv=$((8445+o)); sink=$((5201+o)); sock=$((1090+o))
 W=$(mktemp -d); cd "$W"; umask 077
 export TS_PASSWORD=$(openssl rand -hex 16); bash "$here/test/cert.sh"; export TS_TEST_CA=$PWD/ca.der; N="-name test.example.com"

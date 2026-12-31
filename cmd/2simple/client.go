@@ -87,7 +87,7 @@ func (c *client) serve(l *net.TCPConn) {
 		if ended {
 			return
 		}
-		if err := st.forward(s.w, l, nil, func(out *sender) { c.help(st, s.id, true, out.done) }); err != nil {
+		if err := st.forward(s.w, l, health{lossy: c.pool.bad}, func(out *sender) { c.help(st, s.id, true, out.done) }); err != nil {
 			s.Close()
 			return
 		}
@@ -95,7 +95,7 @@ func (c *client) serve(l *net.TCPConn) {
 	}()
 	if err := st.collect(wire.NewReader(s), l, func(in *receiver) {
 		if s.w.Keep() {
-			go in.acks(s.w)
+			go in.acks(&st.main, s.w)
 		}
 		go c.help(st, s.id, false, in.done)
 	}); err != nil {
@@ -172,7 +172,7 @@ func runClient(args []string) {
 	conns := f.Int("conns", 2, "最多同时开几条连接")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
-	udp := f.Bool("udp", udpDefault, "优先走 UDP，不通时自动换 TCP")
+	udp := f.String("udp", udpDefault, "什么时候用 UDP：auto 线路丢包或者 TCP 连不上时，always 总是优先，off 不用")
 	f.Parse(args)
 
 	host, err := domain(*name, *srv)
@@ -182,8 +182,14 @@ func runClient(args []string) {
 	c := &client{server: *srv, name: host, cc: *cc, lowat: *lowat,
 		headers: requestHeaders(host, token(password())), helpers: newHelpers()}
 	c.pool = pool{dial: c.dial, max: max(1, *conns)}
-	if *udp {
-		c.route.dial = c.dialUDP
+	switch *udp {
+	case "auto":
+		c.route.dial, c.route.want = c.dialUDP, c.pool.bad
+	case "always":
+		c.route.dial, c.route.want = c.dialUDP, func() bool { return true }
+	case "off":
+	default:
+		log.Fatal("-udp 只能是 auto、always 或者 off")
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
