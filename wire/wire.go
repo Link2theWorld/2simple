@@ -2,8 +2,9 @@
 // encrypted transport protocol that carries TCP connections over TLS and HTTP/2
 // or HTTP/3.
 //
-// Each tunnel is one HTTP/2 POST. The request body carries upstream data, the
-// response body carries downstream data, and both are sequences of frames:
+// Each tunnel is one HTTP/2 or HTTP/3 POST. The request body carries upstream
+// data, the response body carries downstream data, and both are sequences of
+// frames:
 //
 //	data length (2) | padding length (2) | data | padding
 //
@@ -15,7 +16,7 @@
 //
 // wire 是 2Simple 验证版的隧道数据格式。
 //
-// 一条隧道就是一个 HTTP/2 的 POST：请求正文是上行，响应正文是下行，两边都由帧组成。
+// 一条隧道就是一个 HTTP/2 或 HTTP/3 的 POST：请求正文是上行，响应正文是下行，两边都由帧组成。
 //
 //	帧：数据长度(2) 填充长度(2) 数据 填充
 //	数据长度的最高位是 1，表示数据用字典压缩过，见 pack；只有上行的第一帧会这样。
