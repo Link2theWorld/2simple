@@ -30,6 +30,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"sync"
 )
 
 const (
@@ -39,11 +40,31 @@ const (
 	maxPad       = 1024
 )
 
+// 分路帧：长度的次高位是 1，数据的开头是种类(1) 位置(8)。大流量时一条隧道的数据拆成块，
+// 由几条连接一起搬，位置从改成分路的那一刻算起。
+const (
+	Start = 1 + iota // 从这里开始，这个方向的数据都用 Chunk 发
+	Chunk            // 一块数据
+	End              // 一共就这么多
+	Ack              // 到这个位置之前都收齐了
+)
+
+const (
+	extFlag  = 1 << 14
+	extHead  = 9
+	MaxChunk = MaxData - extHead
+)
+
+// Writer 可以由几个协程同时使用。
 type Writer struct {
-	w   io.Writer
-	n   int
-	up  bool // 上行：小帧的填充短一些
-	buf []byte
+	Flush  func() error // 不为空的话，每写一帧就调用一次
+	mu     sync.Mutex
+	keep   bool // 数据写完之后先不结束这个流，后面还要发 Ack
+	closed bool
+	w      io.Writer
+	n      int
+	up     bool // 上行：小帧的填充短一些
+	buf    []byte
 }
 
 func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
@@ -51,7 +72,7 @@ func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
 // NewRequestWriter 给上行用，和 NewWriter 只差填充的长短。
 func NewRequestWriter(w io.Writer) *Writer { return &Writer{w: w, up: true} }
 
-func (w *Writer) frame(d []byte) error {
+func (w *Writer) frame(d []byte, last bool) error {
 	pad, flag := 0, 0
 	if w.up && w.n == 0 && len(d) >= packMin && len(d) <= packMax {
 		if c := pack(d); len(c) < len(d)*19/20 {
@@ -73,18 +94,29 @@ func (w *Writer) frame(d []byte) error {
 	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(pad))
 	w.buf = append(w.buf, d...)
 	w.buf = append(w.buf, make([]byte, pad)...)
-	if l, ok := w.w.(lastWriter); ok && len(d) == 0 {
-		return l.WriteLast(w.buf)
+	return w.put(last)
+}
+
+func (w *Writer) put(last bool) error {
+	if last {
+		w.closed = true
+		if l, ok := w.w.(lastWriter); ok {
+			return l.WriteLast(w.buf)
+		}
 	}
-	_, err := w.w.Write(w.buf)
-	return err
+	if _, err := w.w.Write(w.buf); err != nil || w.Flush == nil {
+		return err
+	}
+	return w.Flush()
 }
 
 func (w *Writer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	total := 0
 	for len(p) > 0 {
 		d := p[:min(len(p), MaxData)]
-		if err := w.frame(d); err != nil {
+		if err := w.frame(d, false); err != nil {
 			return total, err
 		}
 		total += len(d)
@@ -94,7 +126,44 @@ func (w *Writer) Write(p []byte) (int, error) {
 }
 
 // CloseWrite 告诉对方这个方向正常结束。
-func (w *Writer) CloseWrite() error { return w.frame(nil) }
+func (w *Writer) CloseWrite() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.frame(nil, !w.keep)
+}
+
+// Keep 让 CloseWrite 只说数据写完了、不结束这个流；已经结束了就返回 false。
+func (w *Writer) Keep() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.keep = !w.closed
+	return w.keep
+}
+
+// Finish 结束这个流，已经结束了就什么都不做。
+func (w *Writer) Finish() error {
+	w.mu.Lock()
+	done := w.closed
+	w.mu.Unlock()
+	if done {
+		return nil
+	}
+	return w.Ext(Ack, 0, nil, true)
+}
+
+// Ext 发一个分路帧，last 表示发完就结束这个流。
+func (w *Writer) Ext(kind byte, at uint64, d []byte, last bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return io.ErrClosedPipe
+	}
+	w.buf = binary.BigEndian.AppendUint16(w.buf[:0], uint16(extHead+len(d))|extFlag)
+	w.buf = append(w.buf, 0, 0, kind)
+	w.buf = binary.BigEndian.AppendUint64(w.buf, at)
+	w.buf = append(w.buf, d...)
+	return w.put(last)
+}
 
 // lastWriter 能把最后一段数据和“写完了”一起发出去，省一个小包。
 type lastWriter interface{ WriteLast(p []byte) error }
@@ -105,6 +174,8 @@ type Reader struct {
 	pad  int
 	end  bool
 	buf  []byte // 解压出来、还没读走的
+
+	OnExt func(kind byte, at uint64, d []byte) error // 收到分路帧时调用，d 归它所有
 }
 
 func NewReader(r io.Reader) *Reader { return &Reader{r: r} }
@@ -135,8 +206,22 @@ func (r *Reader) Read(p []byte) (int, error) {
 		}
 		r.data = int(binary.BigEndian.Uint16(h[0:]))
 		r.pad = int(binary.BigEndian.Uint16(h[2:]))
-		packed := r.data&packFlag != 0
-		r.data &^= packFlag
+		packed, ext := r.data&packFlag != 0, r.data&extFlag != 0
+		r.data &^= packFlag | extFlag
+		if ext {
+			b := make([]byte, r.data)
+			if r.OnExt == nil || packed || r.pad > 0 || len(b) < extHead {
+				return 0, errors.New("帧格式不对")
+			}
+			r.data = 0
+			if _, err := io.ReadFull(r.r, b); err != nil {
+				return 0, noEOF(err)
+			}
+			if err := r.OnExt(b[0], binary.BigEndian.Uint64(b[1:]), b[extHead:]); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if r.data > MaxData || r.pad > maxPad || packed && (r.data == 0 || r.data > packMax) {
 			return 0, errors.New("帧格式不对")
 		}
@@ -164,6 +249,18 @@ func (r *Reader) Read(p []byte) (int, error) {
 	return n, noEOF(err)
 }
 
+// Rest 在数据正常结束之后继续收分路帧，直到这个流结束。
+func (r *Reader) Rest() error {
+	for {
+		r.end = false
+		if n, err := r.Read(make([]byte, 1)); n > 0 {
+			return errors.New("结束之后还有数据")
+		} else if err != io.EOF {
+			return err
+		}
+	}
+}
+
 func noEOF(err error) error {
 	if err == io.EOF {
 		return io.ErrUnexpectedEOF
@@ -171,32 +268,36 @@ func noEOF(err error) error {
 	return err
 }
 
-// MaxEarly 是请求头里最多带多少早到的数据，多出来的走正文。
+// MaxEarly 是客户端最多等着和请求一起发的数据。
 const MaxEarly = 4 << 10
 
-// Hello 编出放在请求头里的内容：地址长度(1) 主机:端口 数据长度(2) 最早的数据 填充。
-func Hello(target string, early []byte) (string, error) {
-	if len(target) == 0 || len(target) > 255 || len(early) > MaxEarly {
-		return "", errors.New("长度不对")
-	}
-	b := append([]byte{byte(len(target))}, target...)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(early)))
-	b = append(b, early...)
-	b = append(b, make([]byte, rand.IntN(8))...)
-	return base64.RawURLEncoding.EncodeToString(b), nil
+// Hello 是放在请求头里的内容。
+type Hello struct {
+	Target string  // 目标 主机:端口；空的话是给已有的隧道再加一路
+	ID     [8]byte // 隧道的编号
+	Up     bool    // 加的这一路搬上行还是下行
+	Room   int     // 分路时客户端最多替没到齐的数据留多少兆字节
 }
 
-// ParseHello 是 Hello 的反过程。
-func ParseHello(s string) (target string, early []byte, err error) {
-	bad := errors.New("请求头格式不对")
+// String 编成：标志(1) 编号(8) 地址长度(1) 地址 填充。标志的最高位是上行，低七位是 Room。
+func (h Hello) String() string {
+	f := byte(h.Room & 0x7f)
+	if h.Up {
+		f |= 0x80
+	}
+	b := append([]byte{f}, h.ID[:]...)
+	b = append(append(b, byte(len(h.Target))), h.Target...)
+	b = append(b, make([]byte, rand.IntN(8))...)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseHello 是 String 的反过程。
+func ParseHello(s string) (h Hello, err error) {
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil || len(b) < 1 || b[0] == 0 || len(b) < 1+int(b[0])+2 {
-		return "", nil, bad
+	if err != nil || len(b) < 10 || len(b) < 10+int(b[9]) {
+		return h, errors.New("请求头格式不对")
 	}
-	target, b = string(b[1:1+b[0]]), b[1+int(b[0]):]
-	n := int(binary.BigEndian.Uint16(b))
-	if len(b) < 2+n {
-		return "", nil, bad
-	}
-	return target, b[2 : 2+n], nil
+	h.Up, h.Room, h.ID = b[0]&0x80 != 0, int(b[0]&0x7f), [8]byte(b[1:])
+	h.Target = string(b[10 : 10+int(b[9])])
+	return h, nil
 }

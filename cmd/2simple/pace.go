@@ -1,6 +1,8 @@
 package main
 
 import (
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go/congestion"
@@ -40,6 +42,16 @@ type pacer struct {
 
 	ownAck, ownLost float64 // 慢发的那几轮里送达和丢掉的，逐渐淡忘
 
+	freeAck, freeLost float64     // 发得比线路慢的时候送达和丢掉的
+	early             int         // 提速阶段连着几轮有零星的丢包
+	lossy             atomic.Bool // 线路自己在丢包，别的协程会来问
+
+	g     *group
+	share float64 // 几条连接加起来超过线路能跑的时候，各自按这个比例少发
+	peers int
+	hint  float64 // 同一个客户刚才跑到过的速度，新连接从这里起步
+	known bool    // 刚才就知道线路在丢包
+
 	tokens  float64
 	tokenAt monotime.Time
 	choked  bool // 最近是被在途的量卡住的，不是没数据可发
@@ -53,6 +65,7 @@ type pkt struct {
 	deliveredAt monotime.Time
 	idle        bool // 发它的时候手头没有更多数据，量出来的速度偏低
 	calm        bool // 发它的时候比线路慢，它要是丢了，就是线路自己丢的
+	free        bool // 和 calm 差不多，还包括手头没数据、发不快的时候
 }
 
 const (
@@ -70,7 +83,104 @@ const (
 
 var gains = [...]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
 
-func newPacer(size congestion.ByteCount) *pacer { return &pacer{mss: float64(size), mode: modeStart} }
+func newPacer(size congestion.ByteCount, g *group) *pacer {
+	p := &pacer{mss: float64(size), mode: modeStart, g: g, share: 1}
+	p.hint, p.known = g.recall()
+	p.lossy.Store(p.known)
+	return p
+}
+
+// group 是同一个客户的几条连接。它们挤在同一条线路上，各算各的会加起来发得太多，
+// 所以把送达的合在一起量，加速和减速也一起来。
+type group struct {
+	users int       // 有几条连接，和 left 一起由 groups 管
+	left  time.Time // 最后一条是什么时候断的
+	mu    sync.Mutex
+	lanes map[*pacer]laneRate
+	got   float64 // 从 since 起一共送达的
+	since monotime.Time
+	thin  bool // 这段时间里有的连接没数据可发，量出来的偏低
+	top   [bwRounds]float64
+	n     int
+	saved float64 // 最近量到的总速度
+	lossy bool
+	at    monotime.Time
+}
+
+const recallFor = 5 * time.Minute // 上次量到的速度记这么久
+
+// recall 返回新来的连接可以从多快起步，以及线路是不是在丢包。
+func (g *group) recall() (float64, bool) {
+	if g == nil {
+		return 0, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.saved == 0 || monotime.Now().Sub(g.at) > recallFor {
+		return 0, false
+	}
+	return g.saved / float64(len(g.lanes)+1) / 2, g.lossy
+}
+
+type laneRate struct {
+	rate float64
+	at   monotime.Time
+	idle bool
+}
+
+const laneFor = time.Second // 这么久没有送达就不算数了
+
+// see 记下 p 刚送达了 bytes，返回现在有几条连接在发，以及各自该按多大比例发。
+func (g *group) see(p *pacer, now monotime.Time, bytes float64, idle bool) (int, float64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.lanes == nil {
+		g.lanes = map[*pacer]laneRate{}
+	}
+	if _, ok := g.lanes[p]; !ok { // 多了一条，之前量的不作数
+		g.got, g.since, g.thin = 0, now, false
+	}
+	g.lanes[p] = laneRate{p.rate(), now, idle}
+	g.got += bytes
+	g.thin = g.thin || idle
+	if d := now.Sub(g.since); d >= p.base() {
+		v := g.got / d.Seconds()
+		if g.n++; g.thin {
+			v = max(v, g.top[(g.n-1)%bwRounds])
+		}
+		g.top[g.n%bwRounds] = v
+		g.got, g.since, g.thin = 0, now, false
+	}
+	var top float64
+	for q, l := range g.lanes {
+		if now.Sub(l.at) > laneFor {
+			delete(g.lanes, q)
+		}
+	}
+	for _, v := range g.top {
+		top = max(top, v)
+	}
+	if g.n > 5 {
+		g.saved, g.lossy, g.at = top, p.lossy.Load(), now
+	}
+	if len(g.lanes) < 2 || top == 0 {
+		return 1, 1
+	}
+	// 后来的很难从别人手里抢到速度，所以每条至少给平均的一半，其余的按各自的速度分
+	n := float64(len(g.lanes))
+	least, rest, sum := top/n/2, top, 0.0
+	for _, l := range g.lanes {
+		if l.rate < least && !l.idle {
+			rest -= least
+		} else {
+			sum += l.rate
+		}
+	}
+	if r := g.lanes[p].rate; r < least && !idle && r > 0 {
+		return len(g.lanes), least / r
+	}
+	return len(g.lanes), min(1, rest/sum)
+}
 
 func (p *pacer) rate() float64 {
 	var m float64
@@ -114,9 +224,9 @@ func (p *pacer) base() time.Duration {
 
 // pace 是现在的发送速度，字节每秒。
 func (p *pacer) pace() float64 {
-	r := p.rate()
+	r := p.rate() * p.share
 	if p.mode == modeStart {
-		r = max(r, startPkts*p.mss/p.base().Seconds())
+		r = max(r, p.hint/startGain, startPkts*p.mss/p.base().Seconds())
 	}
 	return max(p.gain()*r/(1-p.loss()*p.spare()), 2*p.mss/p.base().Seconds())
 }
@@ -131,7 +241,10 @@ func (p *pacer) spare() float64 {
 }
 
 func (p *pacer) window() float64 {
-	r := p.rate() / (1 - p.loss())
+	r := p.rate() * p.share / (1 - p.loss())
+	if p.mode == modeStart {
+		r = max(r, p.hint/startGain)
+	}
 	if r == 0 {
 		return startPkts * p.mss
 	}
@@ -207,7 +320,8 @@ func (p *pacer) OnPacketSent(now monotime.Time, inFlight congestion.ByteCount, n
 	for p.first+congestion.PacketNumber(len(p.pkts)) < n {
 		p.pkts = append(p.pkts, pkt{})
 	}
-	p.pkts = append(p.pkts, pkt{float64(size), now, p.firstSent, p.delivered, p.deliveredAt, idle, p.mode == modeCruise && gains[p.phase] < 1})
+	p.pkts = append(p.pkts, pkt{float64(size), now, p.firstSent, p.delivered, p.deliveredAt, idle, p.mode == modeCruise && gains[p.phase] < 1,
+		p.mode == modeCruise && (gains[p.phase] < 1 || idle && p.peers < 2) && p.spare() > 0.7})
 }
 
 // take 取出一个包的记录；没有的话返回空的。
@@ -227,12 +341,15 @@ func (p *pacer) OnCongestionEvent(congestion.PacketNumber, congestion.ByteCount,
 }
 
 func (p *pacer) OnCongestionEventEx(inFlight congestion.ByteCount, now monotime.Time, acked []congestion.AckedPacketInfo, lost []congestion.LostPacketInfo) {
-	left := float64(inFlight)
+	left, before := float64(inFlight), p.delivered
 	for _, l := range lost {
 		k := p.take(l.PacketNumber)
 		p.roundLost += k.bytes
 		if k.calm {
 			p.ownLost += k.bytes
+		}
+		if k.free {
+			p.freeLost += k.bytes
 		}
 		left -= float64(l.BytesLost)
 	}
@@ -247,6 +364,9 @@ func (p *pacer) OnCongestionEventEx(inFlight congestion.ByteCount, now monotime.
 		p.roundAck += k.bytes
 		if k.calm {
 			p.ownAck += k.bytes
+		}
+		if k.free {
+			p.freeAck += k.bytes
 		}
 		if k.idle {
 			p.roundIdle += k.bytes
@@ -264,6 +384,9 @@ func (p *pacer) OnCongestionEventEx(inFlight congestion.ByteCount, now monotime.
 		return
 	}
 	p.deliveredAt, p.firstSent = now, newest.sent
+	if p.g != nil {
+		p.peers, p.share = p.g.see(p, now, p.delivered-before, newest.idle)
+	}
 	p.seeRTT(now)
 	if newest.delivered >= p.roundEnd {
 		p.nextRound()
@@ -298,7 +421,18 @@ func (p *pacer) seeRTT(now monotime.Time) {
 }
 
 func (p *pacer) nextRound() {
-	bad := p.roundLost > 0.3*(p.roundAck+p.roundLost)
+	all := p.roundAck + p.roundLost
+	bad := p.roundLost > 0.3*all
+	if p.mode == modeStart {
+		// 冲得太快挤掉的会一下子丢很多；线路自己丢的是一轮一轮零星地丢
+		if p.roundLost > 0.15*all {
+			p.early = 0
+		} else if p.roundLost > 0 {
+			if p.early++; p.early >= 3 {
+				p.lossy.Store(true)
+			}
+		}
+	}
 	idle := p.roundIdle > p.roundAck/2 // 数据不够多，看不出到没到头
 	p.roundAck, p.roundLost, p.roundIdle = 0, 0, 0
 	p.roundEnd = p.delivered
@@ -309,6 +443,10 @@ func (p *pacer) nextRound() {
 			p.mode = modeDrain
 		}
 	}
+	if p.freeLost >= 3*p.mss || p.freeAck > 500*p.mss {
+		p.lossy.Store(p.freeLost > 0.004*p.freeAck)
+	}
+	p.freeAck, p.freeLost = p.freeAck*0.8, p.freeLost*0.8
 	p.round++
 	p.bw[p.round%bwRounds] = 0
 }
@@ -326,6 +464,15 @@ func (p *pacer) step(now monotime.Time, inFlight float64) {
 			p.mode, p.phase, p.phaseAt = modeCruise, 0, now
 		}
 	case modeCruise:
+		if p.peers > 1 { // 大家按同一个钟点一起加速、一起让，让的时候丢的才是线路自己丢的
+			if i := int(int64(now) / int64(p.base()) % int64(len(gains))); i != p.phase {
+				if gains[p.phase] < 1 {
+					p.ownAck, p.ownLost = p.ownAck*0.8, p.ownLost*0.8
+				}
+				p.phase, p.phaseAt = i, now
+			}
+			return
+		}
 		if now.Sub(p.phaseAt) > p.base() || gains[p.phase] < 1 && inFlight <= bdp {
 			if gains[p.phase] < 1 {
 				p.ownAck, p.ownLost = p.ownAck*0.8, p.ownLost*0.8

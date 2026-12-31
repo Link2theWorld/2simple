@@ -1,7 +1,7 @@
 //go:build appletls && darwin
 
 #include "tls_apple.h"
-#include <CommonCrypto/CommonDigest.h>
+#include "testca_apple.h"
 #include <Network/Network.h>
 #include <Security/Security.h>
 #include <stdatomic.h>
@@ -28,7 +28,6 @@ struct ts_conn {
 	uintptr_t h;
 	size_t room;
 	char *buf;
-	uint8_t pin[32];
 	dispatch_group_t busy; // 还没回来的收发
 };
 
@@ -39,7 +38,7 @@ static dispatch_queue_t queue(void) {
 	return q;
 }
 
-ts_conn *ts_open(const char *host, const char *port, const char *name, const uint8_t *pin, size_t room, uintptr_t h) {
+ts_conn *ts_open(const char *host, const char *port, const char *name, size_t room, uintptr_t h) {
 	ts_conn *t = calloc(1, sizeof *t);
 	t->h = h;
 	t->room = room;
@@ -47,29 +46,12 @@ ts_conn *ts_open(const char *host, const char *port, const char *name, const uin
 	t->busy = dispatch_group_create();
 	t->s = calloc(1, sizeof *t->s);
 	atomic_init(&t->s->refs, 1);
-	bool pinned = pin != NULL;
-	if (pinned) memcpy(t->pin, pin, 32);
 	nw_parameters_t p = nw_parameters_create_secure_tcp(^(nw_protocol_options_t o) {
 		sec_protocol_options_t s = nw_tls_copy_sec_protocol_options(o);
 		sec_protocol_options_set_tls_server_name(s, name);
 		sec_protocol_options_add_tls_application_protocol(s, "h2");
 		sec_protocol_options_add_tls_application_protocol(s, "http/1.1");
-		if (pinned) // 测试用自签证书，按指纹认
-			sec_protocol_options_set_verify_block(s, ^(sec_protocol_metadata_t m, sec_trust_t st, sec_protocol_verify_complete_t done) {
-				SecTrustRef trust = sec_trust_copy_ref(st);
-				CFArrayRef chain = SecTrustCopyCertificateChain(trust);
-				bool ok = false;
-				if (chain && CFArrayGetCount(chain) > 0) {
-					CFDataRef d = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, 0));
-					uint8_t sum[32];
-					CC_SHA256(CFDataGetBytePtr(d), (CC_LONG)CFDataGetLength(d), sum);
-					ok = memcmp(sum, t->pin, 32) == 0;
-					CFRelease(d);
-				}
-				if (chain) CFRelease(chain);
-				CFRelease(trust);
-				done(ok);
-			}, queue());
+		ts_test_ca(s, queue());
 		sec_release(s);
 	}, ^(nw_protocol_options_t o) {
 		nw_tcp_options_set_no_delay(o, true);

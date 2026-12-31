@@ -16,7 +16,7 @@ import (
 
 // opening 手工连上服务端，要一次填充，返回收到的帧类型。
 func opening(t *testing.T, addr, auth string) (kinds []http2.FrameType) {
-	c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	c, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: roots, ServerName: testName, NextProtos: []string{"h2"}})
 	if err != nil {
 		t.Error(err)
 		return
@@ -27,7 +27,7 @@ func opening(t *testing.T, addr, auth string) (kinds []http2.FrameType) {
 	fr := http2.NewFramer(&out, c)
 	fr.WriteSettings()
 	enc := hpack.NewEncoder(&hb)
-	hello, _ := wire.Hello("127.0.0.1:1", nil)
+	hello := wire.Hello{Target: "127.0.0.1:1"}.String()
 	for _, h := range append(get(tunnelPath), hpack.HeaderField{Name: "authorization", Value: auth}, hpack.HeaderField{Name: "cookie", Value: "s=" + hello}) {
 		enc.WriteField(h)
 	}
@@ -46,12 +46,12 @@ func opening(t *testing.T, addr, auth string) (kinds []http2.FrameType) {
 
 func TestServerOpening(t *testing.T) {
 	t.Chdir(t.TempDir())
-	runCert(nil)
+	testCert(t, ".")
 	t.Setenv("TS_PASSWORD", "0123456789abcdef")
 	l, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := l.Addr().String()
 	l.Close()
-	go runServer([]string{"-listen", addr})
+	go runServer([]string{"-listen", addr, "-name", testName})
 	time.Sleep(200 * time.Millisecond)
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, 40)

@@ -11,7 +11,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -67,12 +66,6 @@ func (c *client) secureOnce(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pin []byte
-	if c.pin != "" {
-		if pin, err = hex.DecodeString(c.pin); err != nil || len(pin) != 32 {
-			return nil, errors.New("证书指纹格式不对")
-		}
-	}
 	a := &appleConn{state: make(chan error, 1), gone: make(chan struct{}), read: make(chan int, 1),
 		sent: make(chan struct{}, sendAhead), broken: make(chan struct{})}
 	a.h = cgo.NewHandle(a)
@@ -80,12 +73,7 @@ func (c *client) secureOnce(ctx context.Context) (net.Conn, error) {
 	defer C.free(unsafe.Pointer(ch))
 	defer C.free(unsafe.Pointer(cp))
 	defer C.free(unsafe.Pointer(cn))
-	var pp *C.uint8_t
-	if pin != nil {
-		pp = (*C.uint8_t)(C.CBytes(pin))
-		defer C.free(unsafe.Pointer(pp))
-	}
-	a.p = C.ts_open(ch, cp, cn, pp, C.size_t(readSize), C.uintptr_t(a.h))
+	a.p = C.ts_open(ch, cp, cn, C.size_t(readSize), C.uintptr_t(a.h))
 	select {
 	case err = <-a.state:
 	case <-ctx.Done():

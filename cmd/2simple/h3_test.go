@@ -29,19 +29,15 @@ func startPair(t *testing.T, server, client []string) string {
 		c.Dir = dir
 		return c
 	}
-	out, err := run("cert").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	testCert(t, dir)
 	free := func() string {
 		l, _ := net.Listen("tcp", "127.0.0.1:0")
 		defer l.Close()
 		return l.Addr().String()
 	}
 	srv, sock := free(), free()
-	for _, a := range [][]string{append([]string{"server", "-listen", srv, "-allow", "*"}, server...),
-		append([]string{"client", "-server", srv, "-listen", sock, "-pin", pin}, client...)} {
+	for _, a := range [][]string{append([]string{"server", "-name", testName, "-listen", srv, "-allow", "*"}, server...),
+		append([]string{"client", "-server", srv, "-listen", sock, "-name", testName}, client...)} {
 		c := run(a...)
 		c.Stderr = os.Stderr
 		if err := c.Start(); err != nil {

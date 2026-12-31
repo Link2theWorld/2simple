@@ -4,10 +4,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
-	"errors"
 	"io"
 	"time"
 
@@ -18,17 +15,7 @@ import (
 const udpDefault = false
 
 func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
-	t := &tls.Config{ServerName: c.name, NextProtos: []string{"h3"}}
-	if c.pin != "" {
-		t.InsecureSkipVerify = true
-		t.VerifyConnection = func(cs tls.ConnectionState) error {
-			h := sha256.Sum256(cs.PeerCertificates[0].Raw)
-			if hex.EncodeToString(h[:]) != c.pin {
-				return errors.New("证书指纹不对")
-			}
-			return nil
-		}
-	}
+	t := &tls.Config{ServerName: c.name, NextProtos: []string{"h3"}, RootCAs: roots}
 	start := time.Now()
 	q, err := quic.DialAddr(ctx, c.server, t, &quic.Config{MaxIdleTimeout: 5 * time.Minute,
 		InitialStreamReceiveWindow: 2 << 20, MaxStreamReceiveWindow: 16 << 20,
@@ -37,7 +24,7 @@ func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
 		return nil, err
 	}
 	rtt := time.Since(start)
-	q.SetCongestionControl(newPacer(q.InitialPacketSize()))
+	q.SetCongestionControl(newPacer(q.InitialPacketSize(), &c.group))
 	go func() { // 服务端开的控制流，读掉就行
 		for {
 			s, err := q.AcceptUniStream(context.Background())

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log"
 	"net/http"
@@ -28,6 +29,7 @@ type router struct {
 const (
 	udpHead    = 300 * time.Millisecond // 还没连上时最多先等 UDP 这么久
 	udpDial    = 5 * time.Second
+	udpLate    = 1500 * time.Millisecond // TCP 已经不行了，再等 UDP 这么久
 	udpRest    = 30 * time.Second
 	udpRestMax = 10 * time.Minute
 	udpStrikes = 2
@@ -70,6 +72,30 @@ func (r *router) get(ctx context.Context) *h3conn {
 	return r.conn
 }
 
+// late 等正在拨的 UDP 连接。
+func (r *router) late(ctx context.Context) *h3conn {
+	r.mu.Lock()
+	done := r.dialing
+	r.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(udpLate):
+		case <-ctx.Done():
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conn
+}
+
+// open 表示现在可以用 UDP。
+func (r *router) open() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dial != nil && !time.Now().Before(r.until)
+}
+
 func (r *router) connect(done chan struct{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), udpDial)
 	defer cancel()
@@ -110,104 +136,131 @@ func (r *router) report(c *h3conn, ok bool) {
 	log.Print("UDP 没有回音，先用 TCP")
 }
 
+// lane 是一条开好的请求，w 是它的上行。
+type lane struct {
+	tunnel
+	w  *wire.Writer
+	id [8]byte
+}
+
 type opened struct {
-	s   tunnel
+	l   *lane
 	err error
 	udp bool
 }
 
-// tunnel 建一条隧道，等到服务端说可以了才返回。early 是应用最先说的一段话，last 表示它说完了。
-// w 是已经写过 early 的上行。
-func (c *client) tunnel(ctx context.Context, target string, early []byte, last bool) (tunnel, *wire.Writer, error) {
-	hello, err := wire.Hello(target, nil)
+// request 开一条请求，等到服务端说可以了才返回。early 是应用最先说的一段话，last 表示它说完了。
+func (c *client) request(ctx context.Context, h opener, hello wire.Hello, early []byte, last bool) (*lane, error) {
+	fields := append(c.headers[:len(c.headers):len(c.headers)], hpack.HeaderField{Name: "cookie", Value: "s=" + hello.String(), Sensitive: true})
+	s, err := h.start(ctx, fields)
 	if err != nil {
-		return nil, nil, err
+		return nil, errNotSent{err}
 	}
-	fields := append(c.headers[:len(c.headers):len(c.headers)], hpack.HeaderField{Name: "cookie", Value: "s=" + hello, Sensitive: true})
-	ws := map[tunnel]*wire.Writer{}
-	var mu sync.Mutex
-	try := func(ctx context.Context, h *h3conn) (tunnel, error) {
-		var s tunnel
-		if h != nil {
-			hs, err := h.open(ctx, fields)
-			if err != nil {
-				return nil, err
-			}
-			s = hs
-		} else {
-			h, err := c.pool.get(ctx)
-			if err != nil {
-				return nil, err
-			}
-			hs, err := h.open(fields)
-			if err != nil {
-				return nil, err
-			}
-			s = hs
-		}
-		stop := context.AfterFunc(ctx, func() { s.Close() })
-		w := wire.NewRequestWriter(s)
-		if len(early) > 0 {
-			_, err = w.Write(early)
-		}
-		if err == nil && last {
-			err = w.CloseWrite()
-		}
-		var code int
-		if err == nil {
-			if code, err = s.waitStatus(); err == nil && code != http.StatusOK {
-				err = errStatus(code)
-			}
-		}
-		if !stop() && err == nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			s.Close()
-			return nil, err
-		}
-		mu.Lock()
-		ws[s] = w
-		mu.Unlock()
-		return s, nil
+	stop := context.AfterFunc(ctx, func() { s.Close() })
+	l := &lane{s, wire.NewRequestWriter(s), hello.ID}
+	if len(early) > 0 {
+		_, err = l.w.Write(early)
 	}
+	if err == nil && last {
+		err = l.w.CloseWrite()
+	}
+	var code int
+	if err == nil {
+		if code, err = s.waitStatus(); err == nil && code != http.StatusOK {
+			err = errStatus(code)
+		}
+	}
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// opener 是能开新请求的连接。
+type opener interface {
+	start(ctx context.Context, fields []hpack.HeaderField) (tunnel, error)
+}
+
+func (h *h3conn) start(ctx context.Context, fields []hpack.HeaderField) (tunnel, error) {
+	s, err := h.open(ctx, fields)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (h *h2conn) start(_ context.Context, fields []hpack.HeaderField) (tunnel, error) {
+	s, err := h.open(fields)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (p *pool) start(ctx context.Context, fields []hpack.HeaderField) (tunnel, error) {
+	h, err := p.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.start(ctx, fields)
+}
+
+// tunnel 建一条隧道。
+func (c *client) tunnel(ctx context.Context, hello wire.Hello, early []byte, last bool) (*lane, error) {
 	h := c.route.get(ctx)
 	if h == nil {
-		s, err := try(ctx, nil)
-		return s, ws[s], err
+		l, err := c.request(ctx, &c.pool, hello, early, last)
+		if errors.As(err, new(errNotSent)) { // TCP 连不上，也许 UDP 这时候连上了
+			if h = c.route.late(ctx); h != nil {
+				return c.request(ctx, h, hello, early, last)
+			}
+		}
+		return l, err
 	}
 	// 加密握手的开头发两遍也没关系，所以 UDP 太久没回音时可以用 TCP 再来一次；别的数据不行。
-	again := len(early) > 0 && early[0] == 0x16 && !last
+	twice := len(early) > 0 && early[0] == 0x16 && !last
 	ch := make(chan opened, 2)
 	uctx, stopUDP := context.WithCancel(ctx)
 	tctx, stopTCP := context.WithCancel(ctx)
 	defer stopUDP()
 	defer stopTCP()
-	go func() { s, err := try(uctx, h); ch <- opened{s, err, true} }()
+	go func() { l, err := c.request(uctx, h, hello, early, last); ch <- opened{l, err, true} }()
 	t := time.NewTimer(2*h.rtt + replyWait)
 	defer t.Stop()
-	running := 1
+	running, backed := 1, false
 	backup := func() {
-		if again {
-			again = false
+		if !backed {
+			backed = true
 			running++
-			go func() { s, err := try(tctx, nil); ch <- opened{s, err, false} }()
+			again := hello
+			rand.Read(again.ID[:])
+			go func() { l, err := c.request(tctx, &c.pool, again, early, last); ch <- opened{l, err, false} }()
 		}
 	}
 	sent := time.Now()
 	for {
 		select {
 		case <-t.C:
-			backup()
+			if twice {
+				backup()
+			}
 		case o := <-ch:
 			running--
 			var code errStatus
 			if o.udp {
 				if o.err == nil || errors.As(o.err, &code) {
 					c.route.report(h, true)
-				} else if !h.usable() {
-					c.route.report(h, false)
-					backup()
+				} else {
+					if !h.usable() {
+						c.route.report(h, false)
+					}
+					if twice || errors.As(o.err, new(errNotSent)) {
+						backup()
+					}
 				}
 			}
 			if o.err == nil {
@@ -217,20 +270,21 @@ func (c *client) tunnel(ctx context.Context, target string, early []byte, last b
 				if running > 0 {
 					go func() {
 						if l := <-ch; l.err == nil {
-							l.s.Close()
+							l.l.Close()
 						}
 					}()
 				}
-				mu.Lock()
-				defer mu.Unlock()
-				return o.s, ws[o.s], nil
+				return o.l, nil
 			}
 			if running == 0 {
-				return nil, nil, o.err
+				return nil, o.err
 			}
 		}
 	}
 }
+
+// errNotSent 表示什么都没发出去，换条路重来没有副作用。
+type errNotSent struct{ error }
 
 type errStatus int
 

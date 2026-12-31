@@ -2,27 +2,19 @@ package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,7 +32,13 @@ type server struct {
 	dialer  *net.Dialer
 	allowed map[string]bool
 	alt     string // 告诉浏览器同一个端口也能走 UDP
+
+	mu      sync.Mutex
+	tunnels map[[8]byte]*stripes // 正开着的隧道，加路的时候按编号找
 }
+
+// lossKey 对应的值能说出这条连接丢不丢包。
+type lossKey struct{}
 
 // 不让客户端借隧道去连服务器自己的内部端口。
 func (s *server) check(_, addr string, _ syscall.RawConn) error {
@@ -117,91 +115,153 @@ func (s *server) tunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	target, early, err := wire.ParseHello(ck.Value)
+	h, err := wire.ParseHello(ck.Value)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if h.Target == "" {
+		s.lane(w, r, h)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	c, err := s.dialer.DialContext(ctx, "tcp", target)
+	c, err := s.dialer.DialContext(ctx, "tcp", h.Target)
 	cancel()
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
-	defer c.Close()
-	if len(early) > 0 {
-		if _, err := c.Write(early); err != nil {
-			http.Error(w, "bad gateway", http.StatusBadGateway)
-			return
-		}
-	}
 	stop := context.AfterFunc(r.Context(), func() { c.Close() })
 	defer stop()
 
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
+	st := &stripes{}
+	if h.Room > 0 {
+		s.mu.Lock()
+		s.tunnels[h.ID] = st
+		s.mu.Unlock()
+	}
+	defer func() {
+		s.mu.Lock()
+		if s.tunnels[h.ID] == st {
+			delete(s.tunnels, h.ID)
+		}
+		s.mu.Unlock()
+		c.Close()
+		st.stop()
+		rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		st.wg.Wait() // 返回之后就不能再写了
+	}()
+
+	down := accept(w, rc)
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		if _, err := pump(c, wire.NewReader(r.Body), nil); err != nil {
+		if st.collect(wire.NewReader(r.Body), c, func(in *receiver) {
+			if down.Keep() {
+				st.wg.Go(func() { in.acks(down) })
+			}
+		}) != nil {
 			c.Close()
 			return
 		}
 		c.(*net.TCPConn).CloseWrite()
 	}()
-	down := wire.NewWriter(w)
 	// 等一小会儿，让响应头和第一段数据一起走；对方一直不说话就先把响应头发出去。
 	first := make([]byte, 4<<10)
 	c.SetReadDeadline(time.Now().Add(headerWait))
 	n, err := c.Read(first)
 	c.SetReadDeadline(time.Time{})
 	if n > 0 {
-		if _, err := down.Write(first[:n]); err != nil {
+		_, werr := down.Write(first[:n])
+		if werr != nil {
 			return
 		}
-	}
-	if rc.Flush() != nil {
+	} else if rc.Flush() != nil {
 		return
 	}
 	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		_, err = pump(down, gather{c}, rc.Flush)
+		if lossy, _ := r.Context().Value(lossKey{}).(func() bool); lossy != nil && h.Room > 0 {
+			err = st.forward(down, gather{c}, lossy, nil)
+		} else {
+			_, err = pump(down, gather{c}, nil)
+		}
 	}
 	if err != nil && err != io.EOF {
 		panic(http.ErrAbortHandler)
 	}
-	if down.CloseWrite() != nil || rc.Flush() != nil {
+	if down.CloseWrite() != nil {
 		return
 	}
 	// 等客户端也收完尾再结束这个请求，否则它会收到一个重置。
 	select {
 	case <-upDone:
 		rc.SetReadDeadline(time.Now().Add(5 * time.Second))
-		io.Copy(io.Discard, r.Body)
+		if st.rest != nil {
+			<-st.rest
+		} else {
+			io.Copy(io.Discard, r.Body)
+		}
 	case <-time.After(halfCloseWait):
+	}
+}
+
+// accept 写好响应头，返回写下行用的。
+func accept(w http.ResponseWriter, rc *http.ResponseController) *wire.Writer {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	down := wire.NewWriter(w)
+	down.Flush = rc.Flush
+	return down
+}
+
+// lane 给已有的隧道多加一路。
+func (s *server) lane(w http.ResponseWriter, r *http.Request, h wire.Hello) {
+	s.mu.Lock()
+	st := s.tunnels[h.ID]
+	s.mu.Unlock()
+	if st != nil && h.Up {
+		st.receiver()
+	} else if st != nil {
+		if out, _ := st.get(); out == nil {
+			st = nil
+		}
+	}
+	if st == nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	rc := http.NewResponseController(w)
+	down := accept(w, rc)
+	if rc.Flush() == nil {
+		st.carry(down, wire.NewReader(r.Body), !h.Up)
 	}
 }
 
 func runServer(args []string) {
 	f := flag.NewFlagSet("server", flag.ExitOnError)
 	listen := f.String("listen", ":8445", "监听地址")
-	cert := f.String("cert", "cert.pem", "证书")
-	key := f.String("key", "key.pem", "私钥")
+	name := f.String("name", "", "网站域名")
+	cert := f.String("cert", "fullchain.pem", "给这个域名签发的证书，续期后会自动换上")
+	key := f.String("key", "privkey.pem", "证书的私钥")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
 	udp := f.Bool("udp", true, "同一个端口也收 UDP")
 	allow := f.String("allow", "", "测试用：额外放行的内部地址，逗号分隔，* 是全部")
 	f.Parse(args)
 
-	s := &server{token: token(password()), allowed: map[string]bool{}}
+	s := &server{token: token(password()), allowed: map[string]bool{}, tunnels: map[[8]byte]*stripes{}}
 	for a := range strings.SplitSeq(*allow, ",") {
 		s.allowed[a] = a != ""
 	}
 	s.dialer = &net.Dialer{Control: s.check, KeepAlive: 30 * time.Second}
-	pair, err := tls.LoadX509KeyPair(*cert, *key)
+	host, err := domain(*name, "")
 	if err != nil {
+		log.Fatal(err)
+	}
+	pair := &certs{cert: *cert, key: *key, name: host}
+	if err := pair.load(); err != nil {
 		log.Fatal(err)
 	}
 	lc := net.ListenConfig{Control: tune(*cc, *lowat)}
@@ -212,7 +272,7 @@ func runServer(args []string) {
 	}
 	srv := &http.Server{
 		Handler:           s,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, DynamicRecordSizingDisabled: true},
+		TLSConfig:         &tls.Config{GetCertificate: pair.get, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, DynamicRecordSizingDisabled: true},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}
@@ -233,25 +293,4 @@ func runServer(args []string) {
 	}
 	log.Printf("服务端已启动 %s", ln.Addr())
 	log.Fatal(srv.ServeTLS(ln, "", ""))
-}
-
-func runCert(args []string) {
-	f := flag.NewFlagSet("cert", flag.ExitOnError)
-	name := f.String("name", "localhost", "证书上的域名")
-	f.Parse(args)
-	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	t := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: *name},
-		DNSNames: []string{*name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(0, 0, 14),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, t, t, &k.PublicKey, k)
-	if err != nil {
-		log.Fatal(err)
-	}
-	kd, _ := x509.MarshalPKCS8PrivateKey(k)
-	os.WriteFile("cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
-	os.WriteFile("key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
-	h := sha256.Sum256(der)
-	fmt.Println(hex.EncodeToString(h[:]))
 }

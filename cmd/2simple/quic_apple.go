@@ -9,8 +9,6 @@ import "C"
 
 import (
 	"context"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -29,15 +27,6 @@ func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pp *C.uint8_t
-	if c.pin != "" {
-		pin, err := hex.DecodeString(c.pin)
-		if err != nil || len(pin) != 32 {
-			return nil, errors.New("证书指纹格式不对")
-		}
-		pp = (*C.uint8_t)(C.CBytes(pin))
-		defer C.free(unsafe.Pointer(pp))
-	}
 	a := &appleQUIC{state: make(chan error, 1), done: make(chan struct{}), final: make(chan struct{})}
 	a.h = cgo.NewHandle(a)
 	ch, cp, cn := C.CString(host), C.CString(port), C.CString(c.name)
@@ -45,7 +34,7 @@ func (c *client) dialUDP(ctx context.Context) (*h3conn, error) {
 	defer C.free(unsafe.Pointer(cp))
 	defer C.free(unsafe.Pointer(cn))
 	start := time.Now()
-	a.p = C.tq_open(ch, cp, cn, pp, C.uintptr_t(a.h))
+	a.p = C.tq_open(ch, cp, cn, C.uintptr_t(a.h))
 	select {
 	case err = <-a.state:
 	case <-ctx.Done():

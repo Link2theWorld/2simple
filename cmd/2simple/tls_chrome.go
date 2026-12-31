@@ -4,9 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -28,18 +25,7 @@ func (c *client) secure(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conf := &utls.Config{ServerName: c.name}
-	if c.pin != "" { // 测试用自签证书，按指纹认
-		conf.InsecureSkipVerify = true
-		conf.VerifyConnection = func(cs utls.ConnectionState) error {
-			h := sha256.Sum256(cs.PeerCertificates[0].Raw)
-			if hex.EncodeToString(h[:]) != c.pin {
-				return errors.New("证书指纹不对")
-			}
-			return nil
-		}
-	}
-	u := utls.UClient(raw, conf, utls.HelloChrome_Auto)
+	u := utls.UClient(raw, &utls.Config{ServerName: c.name, RootCAs: roots}, utls.HelloChrome_Auto)
 	if err := u.HandshakeContext(ctx); err != nil {
 		raw.Close()
 		return nil, err

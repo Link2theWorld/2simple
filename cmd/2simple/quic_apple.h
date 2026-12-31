@@ -4,7 +4,7 @@
 typedef struct tq_conn tq_conn;
 typedef struct tq_stream tq_stream;
 
-tq_conn *tq_open(const char *host, const char *port, const char *name, const uint8_t *pin, uintptr_t h);
+tq_conn *tq_open(const char *host, const char *port, const char *name, uintptr_t h);
 void tq_close(tq_conn *c); // 之后等 tqState 报 3，才能 tq_free
 void tq_free(tq_conn *c);
 

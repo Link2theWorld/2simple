@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"io"
 	mr "math/rand/v2"
+	"slices"
 	"testing"
 	"testing/iotest"
 )
@@ -52,21 +53,47 @@ func TestTruncated(t *testing.T) {
 }
 
 func TestHello(t *testing.T) {
-	early := make([]byte, 1500)
-	rand.Read(early)
-	for _, e := range [][]byte{nil, early[:1], early} {
-		h, err := Hello("example.com:443", e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		target, got, err := ParseHello(h)
-		if err != nil || target != "example.com:443" || !bytes.Equal(got, e) {
-			t.Fatal(target, err)
+	for _, h := range []Hello{{Target: "example.com:443", ID: [8]byte{1, 2, 3}, Room: 8}, {ID: [8]byte{9}, Up: true}} {
+		got, err := ParseHello(h.String())
+		if err != nil || got != h {
+			t.Fatal(got, err)
 		}
 	}
-	for _, h := range []string{"", "AA", "BWFi", "!!", "AWEA", "AWH__w"} {
-		if _, _, err := ParseHello(h); err == nil {
+	for _, h := range []string{"", "AA", "BWFi", "!!", "AWEA", "AAAAAAAAAAAA_w"} {
+		if _, err := ParseHello(h); err == nil {
 			t.Errorf("%q 居然没报错", h)
 		}
+	}
+}
+
+func TestExt(t *testing.T) {
+	var net bytes.Buffer
+	w := NewWriter(&net)
+	w.Write([]byte("one"))
+	w.Ext(Chunk, 7, []byte("two"), false)
+	w.Write([]byte("three"))
+	if !w.Keep() {
+		t.Fatal("还没结束")
+	}
+	w.CloseWrite()
+	w.Ext(Ack, 9, nil, true)
+	if w.Ext(Ack, 10, nil, false) == nil || w.Keep() {
+		t.Fatal("已经结束了还能发")
+	}
+	r := NewReader(&net)
+	var seen []uint64
+	r.OnExt = func(kind byte, at uint64, d []byte) error {
+		seen = append(seen, uint64(kind), at, uint64(len(d)))
+		return nil
+	}
+	got, err := io.ReadAll(r)
+	if string(got) != "onethree" || err != nil {
+		t.Fatalf("%q %v", got, err)
+	}
+	if err := r.Rest(); err != io.ErrUnexpectedEOF {
+		t.Fatal(err)
+	}
+	if !slices.Equal(seen, []uint64{Chunk, 7, 3, Ack, 9, 0}) {
+		t.Fatal(seen)
 	}
 }

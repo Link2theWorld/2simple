@@ -1,7 +1,7 @@
 //go:build appletls && darwin
 
 #include "quic_apple.h"
-#include <CommonCrypto/CommonDigest.h>
+#include "testca_apple.h"
 #include <Network/Network.h>
 #include <Security/Security.h>
 #include <string.h>
@@ -14,7 +14,6 @@ extern void tqStreamGone(uintptr_t h, int final);
 struct tq_conn {
 	nw_connection_group_t g;
 	uintptr_t h;
-	uint8_t pin[32];
 };
 
 struct tq_stream {
@@ -42,11 +41,9 @@ static void discard(nw_connection_t c) {
 	});
 }
 
-tq_conn *tq_open(const char *host, const char *port, const char *name, const uint8_t *pin, uintptr_t h) {
+tq_conn *tq_open(const char *host, const char *port, const char *name, uintptr_t h) {
 	tq_conn *t = calloc(1, sizeof *t);
 	t->h = h;
-	bool pinned = pin != NULL;
-	if (pinned) memcpy(t->pin, pin, 32);
 	nw_parameters_t p = nw_parameters_create_quic(^(nw_protocol_options_t o) {
 		nw_quic_add_tls_application_protocol(o, "h3");
 		// 这两项和系统的网页组件一样，其余的本来就一样
@@ -54,22 +51,7 @@ tq_conn *tq_open(const char *host, const char *port, const char *name, const uin
 		nw_quic_set_initial_max_streams_bidirectional(o, 0);
 		sec_protocol_options_t s = nw_quic_copy_sec_protocol_options(o);
 		sec_protocol_options_set_tls_server_name(s, name);
-		if (pinned) // 测试用自签证书，按指纹认
-			sec_protocol_options_set_verify_block(s, ^(sec_protocol_metadata_t m, sec_trust_t st, sec_protocol_verify_complete_t done) {
-				SecTrustRef trust = sec_trust_copy_ref(st);
-				CFArrayRef chain = SecTrustCopyCertificateChain(trust);
-				bool ok = false;
-				if (chain && CFArrayGetCount(chain) > 0) {
-					CFDataRef d = SecCertificateCopyData((SecCertificateRef)CFArrayGetValueAtIndex(chain, 0));
-					uint8_t sum[32];
-					CC_SHA256(CFDataGetBytePtr(d), (CC_LONG)CFDataGetLength(d), sum);
-					ok = memcmp(sum, t->pin, 32) == 0;
-					CFRelease(d);
-				}
-				if (chain) CFRelease(chain);
-				CFRelease(trust);
-				done(ok);
-			}, queue());
+		ts_test_ca(s, queue());
 		sec_release(s);
 	});
 	nw_parameters_set_prefer_no_proxy(p, true);

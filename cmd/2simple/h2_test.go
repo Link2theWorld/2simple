@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	mr "math/rand/v2"
 	"net"
@@ -27,7 +25,7 @@ func testServer(t *testing.T, h http.HandlerFunc) (*httptest.Server, func(contex
 	s.StartTLS()
 	t.Cleanup(s.Close)
 	return s, func(context.Context) (*h2conn, error) {
-		c, err := tls.Dial("tcp", s.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+		c, err := tls.Dial("tcp", s.Listener.Addr().String(), &tls.Config{RootCAs: s.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs, ServerName: "example.com", NextProtos: []string{"h2"}})
 		if err != nil {
 			return nil, err
 		}
@@ -160,9 +158,8 @@ func TestH2Broken(t *testing.T) {
 
 // 真服务端、真客户端走一遍：大上传不能因为窗口更新被攒着而卡住。
 func TestTunnel(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	runCert(nil)
+	t.Chdir(t.TempDir())
+	testCert(t, ".")
 	t.Setenv("TS_PASSWORD", "0123456789abcdef")
 	sink, _ := net.Listen("tcp", "127.0.0.1:0")
 	go func() {
@@ -180,10 +177,8 @@ func TestTunnel(t *testing.T) {
 		return l.Addr().String()
 	}
 	srv, cli := free(), free()
-	pem, _ := tls.LoadX509KeyPair("cert.pem", "key.pem")
-	pin := fmt.Sprintf("%x", sha256.Sum256(pem.Certificate[0]))
-	go runServer([]string{"-listen", srv, "-allow", sink.Addr().String()})
-	go runClient([]string{"-listen", cli, "-server", srv, "-pin", pin})
+	go runServer([]string{"-listen", srv, "-name", testName, "-allow", sink.Addr().String()})
+	go runClient([]string{"-listen", cli, "-server", srv, "-name", testName})
 	d, _ := proxy.SOCKS5("tcp", cli, nil, proxy.Direct)
 	for range 50 {
 		if c, err := net.Dial("tcp", cli); err == nil {

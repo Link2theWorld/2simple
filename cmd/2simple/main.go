@@ -1,9 +1,11 @@
 // Command 2simple is the server and client of 2Simple, an experimental
 // encrypted transport protocol that carries TCP connections over TLS and HTTP/2.
 //
-//	2simple cert                                create a self-signed test certificate
-//	2simple server -listen :8445                start the server
-//	2simple client -server HOST:8445 -pin HASH  open a local SOCKS5 port
+//	2simple server -listen :8445 -name DOMAIN -cert FILE -key FILE  start the server
+//	2simple client -server DOMAIN:8445                              open a local SOCKS5 port
+//
+// The server needs a certificate for its domain from a publicly trusted CA.
+// Self-signed certificates are rejected on both sides.
 //
 // The shared password is read from the TS_PASSWORD environment variable.
 // This is a prototype without a security audit. Do not use it in production.
@@ -77,7 +79,7 @@ func pump(dst io.Writer, src io.Reader, flush func() error) (int64, error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "用法: 2simple server|client|cert [参数]")
+		fmt.Fprintln(os.Stderr, "用法: 2simple server|client [参数]")
 		os.Exit(2)
 	}
 	if a := os.Getenv("TS_PPROF"); a != "" {
@@ -88,8 +90,6 @@ func main() {
 		runServer(os.Args[2:])
 	case "client":
 		runClient(os.Args[2:])
-	case "cert":
-		runCert(os.Args[2:])
 	default:
 		log.Fatal("不认识的命令: ", os.Args[1])
 	}

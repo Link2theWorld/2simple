@@ -11,7 +11,7 @@
 ## Features
 
 - **Standard encryption.** TLS 1.2 or later, normally TLS 1.3. No home-made ciphers.
-- **Certificate checks.** Regular CA validation, or SHA-256 certificate pinning for self-signed certificates.
+- **Strict certificate checks.** Only certificates issued to your domain by a publicly trusted CA are accepted. With a self-signed, expired or mismatched certificate the server refuses to start and the client refuses to connect.
 - **Multiplexing.** Many TCP streams share a few HTTP/2 connections.
 - **Holds up on lossy links.** Restarts BBR when it underestimates the link, keeps large flow-control windows, and spreads requests over several connections.
 - **Small.** One Go binary is both server and client. On Apple devices the client can use the system TLS stack (`Network.framework`) instead.
@@ -55,25 +55,21 @@ Or install only the `2simple` command, and run it as `2simple` instead of `bin/2
 go install github.com/Link2theWorld/2simple/cmd/2simple@latest
 ```
 
-On the server, create a self-signed test certificate (valid for 14 days) and note the fingerprint it prints:
+Point a domain at the server and get a certificate for it from a publicly trusted CA such as Let's Encrypt. Self-signed certificates are not supported.
+
+Start the server with a password of at least 16 characters. Renewed certificate files are picked up without a restart:
 
 ```bash
-bin/2simple cert
-```
-
-Start the server with a password of at least 16 characters:
-
-```bash
-TS_PASSWORD='your-long-random-password' bin/2simple server -listen :8445
+TS_PASSWORD='your-long-random-password' bin/2simple server -listen :8445 -name your.domain -cert fullchain.pem -key privkey.pem
 ```
 
 On the client machine, start the client. It opens a SOCKS5 port at `127.0.0.1:1090`:
 
 ```bash
-TS_PASSWORD='your-long-random-password' bin/2simple client -server HOST:8445 -pin FINGERPRINT
+TS_PASSWORD='your-long-random-password' bin/2simple client -server your.domain:8445
 ```
 
-With a CA-signed certificate, pass `-cert` and `-key` to the server, and `-name your.domain` instead of `-pin` to the client.
+If `-server` is an IP address, also pass `-name your.domain`, the domain in the certificate.
 
 Check that it works:
 

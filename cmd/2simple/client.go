@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -17,11 +18,13 @@ import (
 )
 
 type client struct {
-	server, name, pin, cc string
-	lowat                 int
-	headers               []hpack.HeaderField
-	pool                  pool
-	route                 router
+	server, name, cc string
+	lowat            int
+	headers          []hpack.HeaderField
+	pool             pool
+	route            router
+	helpers          []*helper
+	group            group
 }
 
 func (c *client) dial(ctx context.Context) (*h2conn, error) {
@@ -65,8 +68,10 @@ func (c *client) serve(l *net.TCPConn) {
 	l.SetReadDeadline(time.Time{})
 	var ne net.Error
 	ended := rerr != nil && !(errors.As(rerr, &ne) && ne.Timeout())
+	hello := wire.Hello{Target: target, Room: room}
+	rand.Read(hello.ID[:])
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	s, w, err := c.tunnel(ctx, target, early[:n], ended)
+	s, err := c.tunnel(ctx, hello, early[:n], ended)
 	cancel()
 	if err != nil {
 		log.Print("隧道没建成: ", err)
@@ -74,26 +79,38 @@ func (c *client) serve(l *net.TCPConn) {
 		return
 	}
 	defer s.Close()
+	st := &stripes{}
+	defer st.stop()
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
 		if ended {
 			return
 		}
-		if _, err := pump(w, l, nil); err != nil {
+		if err := st.forward(s.w, l, nil, func(out *sender) { c.help(st, s.id, true, out.done) }); err != nil {
 			s.Close()
 			return
 		}
-		w.CloseWrite()
+		s.w.CloseWrite()
 	}()
-	if _, err := pump(l, wire.NewReader(s), nil); err != nil {
+	if err := st.collect(wire.NewReader(s), l, func(in *receiver) {
+		if s.w.Keep() {
+			go in.acks(s.w)
+		}
+		go c.help(st, s.id, false, in.done)
+	}); err != nil {
 		l.SetLinger(0)
 		return
 	}
 	l.CloseWrite()
 	select {
 	case <-upDone:
-		io.Copy(io.Discard, s)
+		s.w.Finish()
+		if st.rest != nil {
+			<-st.rest
+		} else {
+			io.Copy(io.Discard, s)
+		}
 	case <-time.After(halfCloseWait):
 	}
 }
@@ -151,16 +168,19 @@ func runClient(args []string) {
 	f := flag.NewFlagSet("client", flag.ExitOnError)
 	listen := f.String("listen", "127.0.0.1:1090", "本地 SOCKS5 地址")
 	srv := f.String("server", "", "服务端 主机:端口")
-	name := f.String("name", "localhost", "证书上的域名")
-	pin := f.String("pin", "", "自签证书的指纹")
+	name := f.String("name", "", "证书上的网站域名，不写就用 -server 里的")
 	conns := f.Int("conns", 2, "最多同时开几条连接")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
 	udp := f.Bool("udp", udpDefault, "优先走 UDP，不通时自动换 TCP")
 	f.Parse(args)
 
-	c := &client{server: *srv, name: *name, pin: *pin, cc: *cc, lowat: *lowat,
-		headers: requestHeaders(*name, token(password()))}
+	host, err := domain(*name, *srv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c := &client{server: *srv, name: host, cc: *cc, lowat: *lowat,
+		headers: requestHeaders(host, token(password())), helpers: newHelpers()}
 	c.pool = pool{dial: c.dial, max: max(1, *conns)}
 	if *udp {
 		c.route.dial = c.dialUDP
