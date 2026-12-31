@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"strconv"
 	"time"
 
@@ -22,6 +21,7 @@ type client struct {
 	lowat                 int
 	headers               []hpack.HeaderField
 	pool                  pool
+	route                 router
 }
 
 func (c *client) dial(ctx context.Context) (*h2conn, error) {
@@ -65,20 +65,9 @@ func (c *client) serve(l *net.TCPConn) {
 	l.SetReadDeadline(time.Time{})
 	var ne net.Error
 	ended := rerr != nil && !(errors.As(rerr, &ne) && ne.Timeout())
-	hello, err := wire.Hello(target, nil)
-	if err != nil {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	h, err := c.pool.get(ctx)
+	s, w, err := c.tunnel(ctx, target, early[:n], ended)
 	cancel()
-	if err != nil {
-		log.Print("连不上服务端: ", err)
-		l.SetLinger(0)
-		return
-	}
-	s, err := h.open(append(c.headers[:len(c.headers):len(c.headers)],
-		hpack.HeaderField{Name: "cookie", Value: "s=" + hello, Sensitive: true}))
 	if err != nil {
 		log.Print("隧道没建成: ", err)
 		l.SetLinger(0)
@@ -88,26 +77,15 @@ func (c *client) serve(l *net.TCPConn) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		w := wire.NewRequestWriter(s)
-		var err error
-		if n > 0 {
-			_, err = w.Write(early[:n])
+		if ended {
+			return
 		}
-		if err == nil && !ended {
-			_, err = pump(w, l, nil)
-		}
-		if err != nil {
+		if _, err := pump(w, l, nil); err != nil {
 			s.Close()
 			return
 		}
 		w.CloseWrite()
 	}()
-	code, err := s.waitStatus()
-	if err != nil || code != http.StatusOK {
-		log.Printf("隧道没建成: 状态 %d %v", code, err)
-		l.SetLinger(0)
-		return
-	}
 	if _, err := pump(l, wire.NewReader(s), nil); err != nil {
 		l.SetLinger(0)
 		return
@@ -178,11 +156,15 @@ func runClient(args []string) {
 	conns := f.Int("conns", 2, "最多同时开几条连接")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
+	udp := f.Bool("udp", udpDefault, "优先走 UDP，不通时自动换 TCP")
 	f.Parse(args)
 
 	c := &client{server: *srv, name: *name, pin: *pin, cc: *cc, lowat: *lowat,
 		headers: requestHeaders(*name, token(password()))}
 	c.pool = pool{dial: c.dial, max: max(1, *conns)}
+	if *udp {
+		c.route.dial = c.dialUDP
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)

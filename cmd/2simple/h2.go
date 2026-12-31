@@ -491,7 +491,7 @@ func (s *h2stream) Read(p []byte) (int, error) {
 }
 
 // Close 收掉这个流；没有正常结束的话告诉对方取消。
-func (s *h2stream) Close() {
+func (s *h2stream) Close() error {
 	h := s.h
 	h.mu.Lock()
 	live := h.streams[s.id] == s
@@ -511,6 +511,7 @@ func (s *h2stream) Close() {
 	if cancel {
 		h.reset(s.id, http2.ErrCodeCancel)
 	}
+	return nil
 }
 
 // pool 平时备着两条连接，靠前的忙不过来时用第二条。每条连接开过十几个流就不再接新的，

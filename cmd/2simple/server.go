@@ -39,6 +39,7 @@ type server struct {
 	token   string
 	dialer  *net.Dialer
 	allowed map[string]bool
+	alt     string // 告诉浏览器同一个端口也能走 UDP
 }
 
 // 不让客户端借隧道去连服务器自己的内部端口。
@@ -59,7 +60,7 @@ func (s *server) check(_, addr string, _ syscall.RawConn) error {
 
 func (s *server) isTunnel(r *http.Request) bool {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return r.ProtoMajor == 2 && r.Method == http.MethodPost && r.URL.Path == tunnelPath &&
+	return r.ProtoMajor >= 2 && r.Method == http.MethodPost && r.URL.Path == tunnelPath &&
 		subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) == 1
 }
 
@@ -69,6 +70,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if s.alt != "" {
+		h.Set("Alt-Svc", s.alt)
+	}
 	h.Set("Vary", "Accept-Encoding, Origin")
 	if s.isTunnel(r) {
 		if c, ok := r.Context().Value(connKey{}).(*servConn); ok {
@@ -187,6 +191,7 @@ func runServer(args []string) {
 	key := f.String("key", "key.pem", "私钥")
 	cc := f.String("cc", "bbr", "拥塞控制")
 	lowat := f.Int("lowat", 256, "系统里最多堆多少 KB 待发数据，0 是不限")
+	udp := f.Bool("udp", true, "同一个端口也收 UDP")
 	allow := f.String("allow", "", "测试用：额外放行的内部地址，逗号分隔，* 是全部")
 	f.Parse(args)
 
@@ -220,6 +225,11 @@ func runServer(args []string) {
 			}
 			h2.ServeConn(sc, &http2.ServeConnOpts{BaseConfig: hs, Handler: h, Context: context.WithValue(context.Background(), connKey{}, sc)})
 		},
+	}
+	if *udp {
+		if err := s.serveUDP(ln.Addr(), pair, srv.IdleTimeout); err != nil {
+			log.Fatal(err)
+		}
 	}
 	log.Printf("服务端已启动 %s", ln.Addr())
 	log.Fatal(srv.ServeTLS(ln, "", ""))
